@@ -8,31 +8,38 @@ import type { PoseLandmarker } from '@mediapipe/tasks-vision'
 import { createPoseLandmarker, PushupRepCounter } from './lib/poseCounter'
 import { isSupabaseConfigured, supabase, type BattleChannel, type PlayerState } from './lib/supabase'
 
-type View = 'home' | 'room'
+type View = 'home' | 'join' | 'room' | 'full'
 type RemotePlayer = PlayerState | null
 
 const DEFAULT_TARGET = 500
 const MIN_TARGET = 5
 const MAX_TARGET = 2000
+// sessionStorage gives every browser tab its own participant identity.
+// It survives refreshes in the same tab, but a copied invite opened in another
+// tab/browser is treated as a separate participant.
 const makeId = () => {
-  const existing = localStorage.getItem('push-battle-player-id')
+  const existing = sessionStorage.getItem('push-battle-player-id')
   if (existing) return existing
   const id = crypto.randomUUID()
-  localStorage.setItem('push-battle-player-id', id)
+  sessionStorage.setItem('push-battle-player-id', id)
   return id
 }
+const getInviteCode = () => new URLSearchParams(window.location.search).get('room')?.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || ''
 const makeRoomCode = () => Math.random().toString(36).slice(2, 8).toUpperCase()
 const cleanName = (name: string) => name.trim().slice(0, 18) || 'Игрок'
 
 export default function App() {
   const playerId = useMemo(makeId, [])
-  const [view, setView] = useState<View>('home')
-  const [playerName, setPlayerName] = useState(localStorage.getItem('push-battle-name') || '')
-  const [roomInput, setRoomInput] = useState(new URLSearchParams(window.location.search).get('room') || '')
+  const initialInviteCode = useMemo(getInviteCode, [])
+  const savedName = localStorage.getItem('push-battle-name') || ''
+  const [view, setView] = useState<View>(() => initialInviteCode ? (savedName.trim() ? 'room' : 'join') : 'home')
+  const [playerName, setPlayerName] = useState(savedName)
+  const [roomInput, setRoomInput] = useState(initialInviteCode)
   const [targetInput, setTargetInput] = useState(String(DEFAULT_TARGET))
   const [matchTarget, setMatchTarget] = useState(DEFAULT_TARGET)
-  const [roomCode, setRoomCode] = useState('')
-  const [isHost, setIsHost] = useState(false)
+  const [roomCode, setRoomCode] = useState(initialInviteCode && savedName.trim() ? initialInviteCode : '')
+  const [isHost, setIsHost] = useState(Boolean(initialInviteCode && sessionStorage.getItem(`push-battle-host:${initialInviteCode}`) === '1'))
+  const [roomAdmitted, setRoomAdmitted] = useState(false)
   const [remote, setRemote] = useState<RemotePlayer>(null)
   const [localReady, setLocalReady] = useState(false)
   const [remoteReady, setRemoteReady] = useState(false)
@@ -80,6 +87,9 @@ export default function App() {
     localStorage.setItem('push-battle-name', cleanName(playerName))
     setRoomCode(normalized)
     setIsHost(host)
+    if (host) sessionStorage.setItem(`push-battle-host:${normalized}`, '1')
+    else sessionStorage.removeItem(`push-battle-host:${normalized}`)
+    setRoomAdmitted(false)
     setMatchTarget(host ? Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(requestedTarget))) : DEFAULT_TARGET)
     setRemote(null)
     setRemoteReady(false)
@@ -92,72 +102,141 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!roomCode || !supabase) return
-    const client = supabase
-    setConnection('connecting')
-    const channel = client.channel(`push-battle:${roomCode}`, {
-      config: { broadcast: { self: false }, private: false },
-    })
-    channelRef.current = channel
+    if (!roomCode) return
+    if (!supabase) {
+      setConnection('error')
+      setMessage('Supabase не настроен. Добавь URL и Publishable Key в переменные окружения.')
+      return
+    }
 
-    channel
-      .on('broadcast', { event: 'player_state' }, ({ payload }) => {
-        const state = payload as PlayerState
-        if (!state || state.playerId === playerId) return
-        setRemote(state)
-        if (state.isHost && Number.isFinite(state.target)) {
-          setMatchTarget(Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(state.target || DEFAULT_TARGET))))
+    const client = supabase
+    let channel: BattleChannel | null = null
+    let cancelled = false
+    let reserved = false
+
+    setConnection('connecting')
+    setRoomAdmitted(false)
+    setMessage('')
+
+    const setupRoom = async () => {
+      // Reserve one of exactly two seats atomically in Postgres before joining
+      // the public Realtime channel. The SQL migration is included in the project.
+      const { data, error } = await client.rpc('join_push_battle_room', {
+        p_room_code: roomCode,
+        p_player_id: playerId,
+        p_player_name: cleanName(playerName),
+        p_is_host: isHost,
+      })
+
+      if (cancelled) {
+        const lateAdmission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean } | null
+        if (!error && lateAdmission?.allowed) {
+          await client.rpc('leave_push_battle_room', { p_room_code: roomCode, p_player_id: playerId })
         }
-        setRemoteScore(state.score || 0)
-        setRemoteReady(Boolean(state.ready))
+        return
+      }
+
+      if (error) {
+        setConnection('error')
+        setMessage(`Не удалось проверить место в комнате. Проверь, что SQL-настройка PUSH BATTLE выполнена в Supabase. Детали: ${error.message}`)
+        return
+      }
+
+      const admission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean; seat?: number; reason?: string } | null
+      if (!admission?.allowed) {
+        setRoomAdmitted(false)
+        setConnection('error')
+        setView('full')
+        return
+      }
+
+      reserved = true
+      setRoomAdmitted(true)
+      setView('room')
+
+      channel = client.channel(`push-battle:${roomCode}`, {
+        config: { broadcast: { self: false }, private: false },
       })
-      .on('broadcast', { event: 'hello' }, () => {
-        const current = localStateRef.current
-        if (current) void channel.send({ type: 'broadcast', event: 'player_state', payload: current })
-      })
-      .on('broadcast', { event: 'start' }, ({ payload }) => {
-        const data = payload as { target?: number }
-        if (Number.isFinite(data?.target)) {
-          setMatchTarget(Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(data.target || DEFAULT_TARGET))))
-        }
-        setStarted(true)
-      })
-      .on('broadcast', { event: 'reset' }, () => {
-        setStarted(false)
-        setLocalReady(false)
-        setRemoteReady(false)
-        setLocalScore(0)
-        setRemoteScore(0)
-      })
-      .subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          setConnection('connected')
-          const state: PlayerState = {
-            playerId,
-            name: cleanName(playerName),
-            score: 0,
-            ready: false,
-            target: matchTargetRef.current,
-            isHost,
-            updatedAt: Date.now(),
+      channelRef.current = channel
+
+      channel
+        .on('broadcast', { event: 'player_state' }, ({ payload }) => {
+          const state = payload as PlayerState
+          if (!state || state.playerId === playerId) return
+          setRemote(state)
+          if (state.isHost && Number.isFinite(state.target)) {
+            setMatchTarget(Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(state.target || DEFAULT_TARGET))))
           }
-          localStateRef.current = state
-          void channel.send({ type: 'broadcast', event: 'hello', payload: { playerId } })
-          void channel.send({ type: 'broadcast', event: 'player_state', payload: state })
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          setConnection('error')
-        }
-      })
+          setRemoteScore(state.score || 0)
+          setRemoteReady(Boolean(state.ready))
+        })
+        .on('broadcast', { event: 'hello' }, () => {
+          const current = localStateRef.current
+          if (current && channel) void channel.send({ type: 'broadcast', event: 'player_state', payload: current })
+        })
+        .on('broadcast', { event: 'start' }, ({ payload }) => {
+          const data = payload as { target?: number }
+          if (Number.isFinite(data?.target)) {
+            setMatchTarget(Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(data.target || DEFAULT_TARGET))))
+          }
+          setStarted(true)
+        })
+        .on('broadcast', { event: 'reset' }, () => {
+          setStarted(false)
+          setLocalReady(false)
+          setRemoteReady(false)
+          setLocalScore(0)
+          setRemoteScore(0)
+        })
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED') {
+            setConnection('connected')
+            const state: PlayerState = {
+              playerId,
+              name: cleanName(playerName),
+              score: 0,
+              ready: false,
+              target: matchTargetRef.current,
+              isHost,
+              updatedAt: Date.now(),
+            }
+            localStateRef.current = state
+            void channel?.send({ type: 'broadcast', event: 'hello', payload: { playerId } })
+            void channel?.send({ type: 'broadcast', event: 'player_state', payload: state })
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            setConnection('error')
+          }
+        })
+    }
+
+    void setupRoom()
 
     return () => {
-      channelRef.current = null
-      void client.removeChannel(channel)
+      cancelled = true
+      if (channel) {
+        if (channelRef.current === channel) channelRef.current = null
+        void client.removeChannel(channel)
+      }
+      // Explicit leave releases the seat. If the browser closes unexpectedly,
+      // the heartbeat timeout in SQL makes the seat available again.
+      if (reserved) {
+        void client.rpc('leave_push_battle_room', { p_room_code: roomCode, p_player_id: playerId })
+      }
     }
   }, [roomCode, playerId, playerName, isHost])
 
   useEffect(() => {
-    if (roomCode && connection === 'connected') void sendLocalState()
-  }, [localReady, localScore, matchTarget, roomCode, connection, sendLocalState])
+    if (!roomCode || !roomAdmitted || !supabase) return
+    const client = supabase
+    const heartbeat = window.setInterval(() => {
+      void client.rpc('heartbeat_push_battle_room', { p_room_code: roomCode, p_player_id: playerId })
+    }, 15000)
+    return () => window.clearInterval(heartbeat)
+  }, [roomCode, roomAdmitted, playerId])
+
+  useEffect(() => {
+    if (roomCode && roomAdmitted && connection === 'connected') void sendLocalState()
+  }, [localReady, localScore, matchTarget, roomCode, roomAdmitted, connection, sendLocalState])
 
   const toggleReady = () => {
     const next = !localReady
@@ -182,6 +261,7 @@ export default function App() {
   const leaveRoom = () => {
     setView('home')
     setRoomCode('')
+    setRoomAdmitted(false)
     setRemote(null)
     setConnection('idle')
     setStarted(false)
@@ -197,6 +277,50 @@ export default function App() {
     } catch {
       setMessage('Не удалось скопировать ссылку. Можно отправить код комнаты вручную: ' + roomCode)
     }
+  }
+
+  if (view === 'join') {
+    return (
+      <main className="page-shell home-shell">
+        <header className="brand-row">
+          <div className="brand-mark"><Dumbbell size={20} /></div>
+          <span>PUSH<span className="brand-light">BATTLE</span></span>
+          <span className="beta-pill">INVITE</span>
+        </header>
+        <section className="setup-card invite-join-card">
+          <div className="eyebrow"><Users size={15}/> ТЕБЯ ПРИГЛАСИЛИ В СОРЕВНОВАНИЕ</div>
+          <h1 className="invite-title">Войти в<br/><span>лобби.</span></h1>
+          <p className="hero-copy">Ссылка уже содержит код комнаты. Введи имя — и сразу попадёшь к сопернику.</p>
+          <label className="field-label" htmlFor="invite-player-name">ТВОЁ ИМЯ</label>
+          <input id="invite-player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
+          <div className="invite-code-line">КОМНАТА <strong>{roomInput || '—'}</strong></div>
+          <button className="primary-button" onClick={() => enterRoom(roomInput, false)} disabled={!playerName.trim() || roomInput.trim().length < 4}>
+            Войти в лобби <span>→</span>
+          </button>
+          {message && <p className="inline-message">{message}</p>}
+          <button className="text-button" onClick={() => { setView('home'); setRoomCode(''); window.history.replaceState({}, '', window.location.pathname) }}>Создать своё соревнование</button>
+        </section>
+      </main>
+    )
+  }
+
+  if (view === 'full') {
+    return (
+      <main className="page-shell home-shell">
+        <header className="brand-row">
+          <div className="brand-mark"><Dumbbell size={20} /></div>
+          <span>PUSH<span className="brand-light">BATTLE</span></span>
+          <span className="beta-pill">ROOM FULL</span>
+        </header>
+        <section className="setup-card invite-join-card">
+          <div className="eyebrow"><Users size={15}/> СОРЕВНОВАНИЕ</div>
+          <h1 className="invite-title">Комната<br/><span>занята.</span></h1>
+          <p className="hero-copy">В этой комнате уже есть два участника. Попроси создателя отправить новую ссылку после завершения текущего матча.</p>
+          <div className="invite-code-line">КОД КОМНАТЫ <strong>{roomCode}</strong></div>
+          <button className="primary-button" onClick={leaveRoom}>На главную <span>→</span></button>
+        </section>
+      </main>
+    )
   }
 
   if (view === 'room') {
@@ -314,6 +438,8 @@ function BattleRoom(props: BattleRoomProps) {
   const [cameraBusy, setCameraBusy] = useState(false)
   const [cameraError, setCameraError] = useState('')
   const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('environment')
+  const [mirrorFrontCamera, setMirrorFrontCamera] = useState(false)
+  const [cameraAspectRatio, setCameraAspectRatio] = useState('4 / 3')
   const [activeDurationMs, setActiveDurationMs] = useState(0)
   const [timerActive, setTimerActive] = useState(false)
   const [poseStatus, setPoseStatus] = useState('Камера не запущена')
@@ -378,18 +504,27 @@ function BattleRoom(props: BattleRoomProps) {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('Браузер не поддерживает доступ к камере. Открой сайт по HTTPS в Safari или Chrome.')
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: {
-          facingMode: { ideal: requestedFacing },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        },
-      })
+      // Prefer the exact requested lens so multi-camera phones don't silently
+      // choose another camera. Fall back to ideal for browsers with limited support.
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { exact: requestedFacing } },
+        })
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: requestedFacing } },
+        })
+      }
       streamRef.current = stream
       if (!videoRef.current) throw new Error('Не найден видеопоток.')
       videoRef.current.srcObject = stream
       await videoRef.current.play()
+      if (videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
+        setCameraAspectRatio(`${videoRef.current.videoWidth} / ${videoRef.current.videoHeight}`)
+      }
       setPoseStatus('Загружаем распознавание позы…')
       const landmarker = await createPoseLandmarker()
       landmarkerRef.current = landmarker
@@ -487,9 +622,9 @@ function BattleRoom(props: BattleRoomProps) {
         <div>
           <div className="eyebrow">КОМНАТА СОРЕВНОВАНИЯ</div>
           <div className="room-code">{roomCode}</div>
-          <div className="muted-small">Отправь другу ссылку или код</div>
+          <div className="muted-small">{connection === 'connected' ? 'Отправь другу ссылку или код' : 'Подключаем и резервируем место…'}</div>
         </div>
-        <button className="copy-button" onClick={onCopy}>{copied ? <Check size={17}/> : <Copy size={17}/>} {copied ? 'Скопировано' : 'Пригласить'}</button>
+        <button className="copy-button" onClick={onCopy} disabled={connection !== 'connected'}>{copied ? <Check size={17}/> : <Copy size={17}/>} {copied ? 'Скопировано' : connection === 'connected' ? 'Пригласить' : 'Подключаем…'}</button>
       </section>
 
       <section className="scoreboard">
@@ -530,12 +665,14 @@ function BattleRoom(props: BattleRoomProps) {
           <button className={`camera-mode-button ${cameraFacing === 'user' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'user') { if (cameraActive) void switchCamera(); else setCameraFacing('user') } }}>Передняя</button>
           <button className="camera-cycle-button" onClick={() => void switchCamera()} disabled={cameraBusy} aria-label="Переключить камеру"><SwitchCamera size={16}/></button>
         </div>
-        <div className="video-frame">
-          <video ref={videoRef} className={`camera-video ${cameraActive ? 'active' : ''} ${cameraFacing === 'user' ? 'front-camera' : ''}`} playsInline muted />
+        {cameraFacing === 'user' && <button type="button" className="mirror-toggle" onClick={() => setMirrorFrontCamera((value) => !value)}>{mirrorFrontCamera ? 'Зеркало включено' : 'Зеркало выключено'}</button>}
+        <div className="video-frame" style={{ aspectRatio: cameraAspectRatio }}>
+          <video ref={videoRef} className={`camera-video ${cameraActive ? 'active' : ''} ${cameraFacing === 'user' ? 'front-camera' : ''} ${cameraFacing === 'user' && mirrorFrontCamera ? 'mirrored' : ''}`} playsInline muted />
           {!cameraActive && <div className="video-placeholder"><Camera size={35}/><span>Предпросмотр камеры появится здесь</span></div>}
           {cameraActive && <div className="camera-overlay"><span>{counterPhase === 'down' ? 'DOWN' : counterPhase === 'up' ? 'UP' : 'FINDING POSE'}</span>{angle !== null && <span>{Math.round(angle)}°</span>}</div>}
         </div>
         <p className="pose-status">{poseStatus}</p>
+        <p className="camera-placement-note">Если телефон лежит экраном вверх, фронтальная камера физически смотрит в потолок. Для съёмки сбоку используй заднюю камеру или поставь телефон под наклоном к себе.</p>
         {cameraError && <div className="error-box">{cameraError}</div>}
         {!cameraActive ? (
           <button className="primary-button" onClick={() => void startCamera()} disabled={cameraBusy}>
