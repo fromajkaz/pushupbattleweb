@@ -12,5 +12,7 @@ export type PlayerState = {
   name: string
   score: number
   ready: boolean
+  target?: number
+  isHost?: boolean
   updatedAt: number
 }

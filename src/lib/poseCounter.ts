@@ -55,11 +55,15 @@ export class PushupRepCounter {
   private phase: 'up' | 'down' | 'finding' = 'finding'
   private count = 0
   private lastRepAt = 0
+  private bottomFrames = 0
+  private topSince = 0
 
-  reset() {
+  reset(startingCount = 0) {
     this.phase = 'finding'
-    this.count = 0
+    this.count = Math.max(0, Math.trunc(startingCount))
     this.lastRepAt = 0
+    this.bottomFrames = 0
+    this.topSince = 0
   }
 
   update(landmarks: NormalizedLandmark[] | undefined): CounterUpdate {
@@ -81,22 +85,42 @@ export class PushupRepCounter {
     }).sort((x, y) => y.visibility - x.visibility)
 
     const best = candidates[0]
-    if (!best || best.visibility < 0.45) {
+    if (!best || best.visibility < 0.55) {
       return { angle: null, phase: this.phase, visible: false, count: this.count }
     }
 
     const angle = angleAtJoint(best.a, best.b, best.c)
     const now = performance.now()
 
-    // Conservative two-state cycle: top -> bottom -> top = one rep.
-    if (angle >= 155) {
-      if (this.phase === 'down' && now - this.lastRepAt > 650) {
-        this.count += 1
-        this.lastRepAt = now
+    // Require a clear bottom position across multiple frames. This avoids
+    // counting small dips or noisy one-frame landmark jumps.
+    if (angle <= 92) {
+      this.bottomFrames += 1
+      this.topSince = 0
+      if (this.bottomFrames >= 2) this.phase = 'down'
+    } else if (angle >= 168) {
+      this.bottomFrames = 0
+      if (this.phase === 'finding') {
+        // Establish the starting top position; the first rep must still go down.
+        this.phase = 'up'
+      } else if (this.phase === 'down') {
+        if (this.topSince === 0) this.topSince = now
+        const topHeldLongEnough = now - this.topSince >= 220
+        const cooldownPassed = now - this.lastRepAt >= 650
+        if (topHeldLongEnough && cooldownPassed) {
+          this.count += 1
+          this.lastRepAt = now
+          this.phase = 'up'
+          this.topSince = 0
+        }
+      } else {
+        this.topSince = 0
       }
-      this.phase = 'up'
-    } else if (angle <= 95) {
-      this.phase = 'down'
+    } else {
+      this.bottomFrames = 0
+      // Keep the down phase while the user is completing the upward movement.
+      // A rep is only awarded after reaching and holding the full top position.
+      if (this.phase !== 'down') this.topSince = 0
     }
 
     return { angle, phase: this.phase, visible: true, count: this.count }

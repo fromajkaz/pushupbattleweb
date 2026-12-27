@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft, Camera, Check, Copy, Dumbbell, LoaderCircle,
   LockKeyhole, Play, RefreshCw, ShieldCheck, Trophy, Users, VideoOff,
-  Wifi, WifiOff,
+  Wifi, WifiOff, SwitchCamera,
 } from 'lucide-react'
 import type { PoseLandmarker } from '@mediapipe/tasks-vision'
 import { createPoseLandmarker, PushupRepCounter } from './lib/poseCounter'
@@ -11,7 +11,9 @@ import { isSupabaseConfigured, supabase, type BattleChannel, type PlayerState } 
 type View = 'home' | 'room'
 type RemotePlayer = PlayerState | null
 
-const TARGET = 500
+const DEFAULT_TARGET = 500
+const MIN_TARGET = 5
+const MAX_TARGET = 2000
 const makeId = () => {
   const existing = localStorage.getItem('push-battle-player-id')
   if (existing) return existing
@@ -27,6 +29,8 @@ export default function App() {
   const [view, setView] = useState<View>('home')
   const [playerName, setPlayerName] = useState(localStorage.getItem('push-battle-name') || '')
   const [roomInput, setRoomInput] = useState(new URLSearchParams(window.location.search).get('room') || '')
+  const [targetInput, setTargetInput] = useState(String(DEFAULT_TARGET))
+  const [matchTarget, setMatchTarget] = useState(DEFAULT_TARGET)
   const [roomCode, setRoomCode] = useState('')
   const [isHost, setIsHost] = useState(false)
   const [remote, setRemote] = useState<RemotePlayer>(null)
@@ -40,6 +44,8 @@ export default function App() {
   const [copied, setCopied] = useState(false)
   const channelRef = useRef<BattleChannel | null>(null)
   const localStateRef = useRef<PlayerState | null>(null)
+  const matchTargetRef = useRef(matchTarget)
+  useEffect(() => { matchTargetRef.current = matchTarget }, [matchTarget])
 
   const displayName = cleanName(playerName)
   const shareUrl = roomCode ? `${window.location.origin}${window.location.pathname}?room=${roomCode}` : ''
@@ -56,13 +62,15 @@ export default function App() {
       name: cleanName(playerName),
       score,
       ready,
+      target: matchTarget,
+      isHost,
       updatedAt: Date.now(),
     }
     localStateRef.current = state
     await broadcast('player_state', state as unknown as Record<string, unknown>)
-  }, [broadcast, localReady, localScore, playerId, playerName])
+  }, [broadcast, isHost, localReady, localScore, matchTarget, playerId, playerName])
 
-  const enterRoom = (code: string, host: boolean) => {
+  const enterRoom = (code: string, host: boolean, requestedTarget = DEFAULT_TARGET) => {
     const normalized = code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
     if (!normalized) return
     if (!playerName.trim()) {
@@ -72,6 +80,7 @@ export default function App() {
     localStorage.setItem('push-battle-name', cleanName(playerName))
     setRoomCode(normalized)
     setIsHost(host)
+    setMatchTarget(host ? Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(requestedTarget))) : DEFAULT_TARGET)
     setRemote(null)
     setRemoteReady(false)
     setLocalReady(false)
@@ -96,6 +105,9 @@ export default function App() {
         const state = payload as PlayerState
         if (!state || state.playerId === playerId) return
         setRemote(state)
+        if (state.isHost && Number.isFinite(state.target)) {
+          setMatchTarget(Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(state.target || DEFAULT_TARGET))))
+        }
         setRemoteScore(state.score || 0)
         setRemoteReady(Boolean(state.ready))
       })
@@ -103,7 +115,13 @@ export default function App() {
         const current = localStateRef.current
         if (current) void channel.send({ type: 'broadcast', event: 'player_state', payload: current })
       })
-      .on('broadcast', { event: 'start' }, () => setStarted(true))
+      .on('broadcast', { event: 'start' }, ({ payload }) => {
+        const data = payload as { target?: number }
+        if (Number.isFinite(data?.target)) {
+          setMatchTarget(Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(data.target || DEFAULT_TARGET))))
+        }
+        setStarted(true)
+      })
       .on('broadcast', { event: 'reset' }, () => {
         setStarted(false)
         setLocalReady(false)
@@ -119,6 +137,8 @@ export default function App() {
             name: cleanName(playerName),
             score: 0,
             ready: false,
+            target: matchTargetRef.current,
+            isHost,
             updatedAt: Date.now(),
           }
           localStateRef.current = state
@@ -133,11 +153,11 @@ export default function App() {
       channelRef.current = null
       void client.removeChannel(channel)
     }
-  }, [roomCode, playerId, playerName])
+  }, [roomCode, playerId, playerName, isHost])
 
   useEffect(() => {
     if (roomCode && connection === 'connected') void sendLocalState()
-  }, [localReady, localScore, roomCode, connection, sendLocalState])
+  }, [localReady, localScore, matchTarget, roomCode, connection, sendLocalState])
 
   const toggleReady = () => {
     const next = !localReady
@@ -148,12 +168,12 @@ export default function App() {
   const startBattle = async () => {
     if (!remote || !localReady || !remoteReady) return
     setStarted(true)
-    await broadcast('start', { startedAt: Date.now() })
+    await broadcast('start', { startedAt: Date.now(), target: matchTarget })
   }
 
   const addDemoRep = () => {
     setLocalScore((score) => {
-      const next = Math.min(TARGET, score + 1)
+      const next = Math.min(matchTarget, score + 1)
       void sendLocalState(next, localReady)
       return next
     })
@@ -192,6 +212,7 @@ export default function App() {
         started={started}
         localScore={localScore}
         remoteScore={remoteScore}
+        target={matchTarget}
         connection={connection}
         copied={copied}
         message={message}
@@ -222,7 +243,15 @@ export default function App() {
         <div className="card-heading"><Users size={18}/><span>Создать соревнование</span></div>
         <label className="field-label" htmlFor="player-name">ТВОЁ ИМЯ</label>
         <input id="player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
-        <button className="primary-button" onClick={() => enterRoom(makeRoomCode(), true)} disabled={!playerName.trim()}>
+        <label className="field-label" htmlFor="target-count">ЦЕЛЬ ДЛЯ КАЖДОГО ИГРОКА</label>
+        <div className="target-presets">
+          {[25, 50, 100, 200, 500].map((value) => (
+            <button key={value} type="button" className={`target-chip ${Number(targetInput) === value ? 'selected' : ''}`} onClick={() => setTargetInput(String(value))}>{value}</button>
+          ))}
+        </div>
+        <input id="target-count" className="text-input target-input" type="number" inputMode="numeric" min={MIN_TARGET} max={MAX_TARGET} value={targetInput} onChange={(e) => setTargetInput(e.target.value)} placeholder="Своё количество"/>
+        <p className="muted-small">От {MIN_TARGET} до {MAX_TARGET} отжиманий. Другу автоматически передастся та же цель.</p>
+        <button className="primary-button" onClick={() => enterRoom(makeRoomCode(), true, Number(targetInput) || DEFAULT_TARGET)} disabled={!playerName.trim() || !Number.isFinite(Number(targetInput)) || Number(targetInput) < MIN_TARGET || Number(targetInput) > MAX_TARGET}>
           Создать комнату <span>→</span>
         </button>
         <div className="or-divider"><span/>ИЛИ<span/></div>
@@ -255,6 +284,7 @@ type BattleRoomProps = {
   started: boolean
   localScore: number
   remoteScore: number
+  target: number
   connection: 'idle' | 'connecting' | 'connected' | 'error'
   copied: boolean
   message: string
@@ -267,15 +297,25 @@ type BattleRoomProps = {
   onReset: () => void
 }
 
+function formatDuration(milliseconds: number): string {
+  const totalSeconds = Math.floor(milliseconds / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+}
+
 function BattleRoom(props: BattleRoomProps) {
   const {
     roomCode, isHost, name, remote, localReady, remoteReady, started,
-    localScore, remoteScore, connection, copied, onCopy, onBack, onReady,
+    localScore, remoteScore, target, connection, copied, onCopy, onBack, onReady,
     onStart, onDemoRep, onScore, onReset,
   } = props
   const [cameraActive, setCameraActive] = useState(false)
   const [cameraBusy, setCameraBusy] = useState(false)
   const [cameraError, setCameraError] = useState('')
+  const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('environment')
+  const [activeDurationMs, setActiveDurationMs] = useState(0)
+  const [timerActive, setTimerActive] = useState(false)
   const [poseStatus, setPoseStatus] = useState('Камера не запущена')
   const [angle, setAngle] = useState<number | null>(null)
   const [counterPhase, setCounterPhase] = useState<'up' | 'down' | 'finding'>('finding')
@@ -288,17 +328,36 @@ function BattleRoom(props: BattleRoomProps) {
   const lastVideoTimeRef = useRef(-1)
   const scoreRef = useRef(localScore)
   const startedRef = useRef(started)
+  const motionTimerRef = useRef({
+    accumulatedMs: 0,
+    segmentStartedAt: null as number | null,
+    lastMotionAt: 0,
+    lastAngle: null as number | null,
+    lastUiSecond: -1,
+  })
 
   useEffect(() => { scoreRef.current = localScore }, [localScore])
   useEffect(() => {
     startedRef.current = started
     // Reset the local detector at the beginning of a new round so movements
     // during camera setup/readiness are not counted.
-    counterRef.current.reset()
+    counterRef.current.reset(localScore)
     scoreRef.current = localScore
+    motionTimerRef.current = { accumulatedMs: 0, segmentStartedAt: null, lastMotionAt: 0, lastAngle: null, lastUiSecond: -1 }
+    setActiveDurationMs(0)
+    setTimerActive(false)
   }, [started])
 
   const stopCamera = useCallback(() => {
+    const motion = motionTimerRef.current
+    if (motion.segmentStartedAt !== null) {
+      motion.accumulatedMs += Math.max(0, motion.lastMotionAt - motion.segmentStartedAt)
+      motion.segmentStartedAt = null
+      motion.lastMotionAt = 0
+      motion.lastAngle = null
+      setActiveDurationMs(motion.accumulatedMs)
+    }
+    setTimerActive(false)
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
     rafRef.current = null
     streamRef.current?.getTracks().forEach((track) => track.stop())
@@ -311,7 +370,7 @@ function BattleRoom(props: BattleRoomProps) {
 
   useEffect(() => () => stopCamera(), [stopCamera])
 
-  const startCamera = async () => {
+  const startCamera = async (requestedFacing: 'user' | 'environment' = cameraFacing) => {
     setCameraBusy(true)
     setCameraError('')
     setPoseStatus('Запрашиваем доступ к камере…')
@@ -322,7 +381,7 @@ function BattleRoom(props: BattleRoomProps) {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
-          facingMode: { ideal: 'environment' },
+          facingMode: { ideal: requestedFacing },
           width: { ideal: 1280 },
           height: { ideal: 720 },
         },
@@ -334,7 +393,7 @@ function BattleRoom(props: BattleRoomProps) {
       setPoseStatus('Загружаем распознавание позы…')
       const landmarker = await createPoseLandmarker()
       landmarkerRef.current = landmarker
-      counterRef.current.reset()
+      counterRef.current.reset(scoreRef.current)
       lastVideoTimeRef.current = -1
       setCameraActive(true)
       setPoseStatus('Встань боком к камере и займи верхнюю позицию.')
@@ -354,9 +413,41 @@ function BattleRoom(props: BattleRoomProps) {
           } else {
             setPoseStatus('Не вижу руку. Отодвинь телефон и покажи плечо, локоть и запястье.')
           }
-          if (startedRef.current && update.count !== scoreRef.current) {
-            scoreRef.current = update.count
-            onScore(update.count)
+
+          // Active-time timer: movement starts the timer; 3.5 seconds without
+          // meaningful angle change pauses it. The final idle grace period is
+          // excluded from the accumulated exercise time.
+          const now = performance.now()
+          const motion = motionTimerRef.current
+          if (startedRef.current && update.visible && update.angle !== null) {
+            if (motion.lastAngle === null) {
+              motion.lastAngle = update.angle
+            } else if (Math.abs(update.angle - motion.lastAngle) >= 3.5) {
+              if (motion.segmentStartedAt === null) motion.segmentStartedAt = now
+              motion.lastMotionAt = now
+              motion.lastAngle = update.angle
+            }
+          }
+          if (motion.segmentStartedAt !== null) {
+            const isMoving = now - motion.lastMotionAt <= 3500
+            if (!isMoving) {
+              motion.accumulatedMs += Math.max(0, motion.lastMotionAt - motion.segmentStartedAt)
+              motion.segmentStartedAt = null
+              motion.lastMotionAt = 0
+            }
+            const currentMs = motion.accumulatedMs + (motion.segmentStartedAt !== null ? Math.max(0, motion.lastMotionAt - motion.segmentStartedAt) : 0)
+            const currentSecond = Math.floor(currentMs / 1000)
+            if (currentSecond !== motion.lastUiSecond) {
+              motion.lastUiSecond = currentSecond
+              setActiveDurationMs(currentMs)
+            }
+            setTimerActive(motion.segmentStartedAt !== null && isMoving)
+          }
+
+          if (startedRef.current && scoreRef.current < target && update.count !== scoreRef.current) {
+            const safeScore = Math.min(target, update.count)
+            scoreRef.current = safeScore
+            onScore(safeScore)
           }
         }
         rafRef.current = requestAnimationFrame(loop)
@@ -371,9 +462,17 @@ function BattleRoom(props: BattleRoomProps) {
     }
   }
 
-  const total = Math.min(TARGET, localScore + remoteScore)
-  const localWon = localScore >= TARGET
-  const remoteWon = remoteScore >= TARGET
+  const switchCamera = async () => {
+    const nextFacing = cameraFacing === 'environment' ? 'user' : 'environment'
+    const wasActive = cameraActive
+    stopCamera()
+    setCameraFacing(nextFacing)
+    if (wasActive) await startCamera(nextFacing)
+  }
+
+  const total = Math.min(target * 2, localScore + remoteScore)
+  const localWon = localScore >= target
+  const remoteWon = remoteScore >= target
   const bothReady = Boolean(remote) && localReady && remoteReady
 
   return (
@@ -397,34 +496,49 @@ function BattleRoom(props: BattleRoomProps) {
         <div className="score-player">
           <div className="player-avatar self-avatar">{name.slice(0, 1).toUpperCase()}</div>
           <div className="player-name">{name} <span className="you-label">ТЫ</span></div>
-          <div className="player-score">{localScore}<small> / {TARGET}</small></div>
-          <div className="score-bar"><span style={{ width: `${Math.min(100, localScore / TARGET * 100)}%` }}/></div>
+          <div className="player-score">{localScore}<small> / {target}</small></div>
+          <div className="score-bar"><span style={{ width: `${Math.min(100, localScore / target * 100)}%` }}/></div>
           <div className="player-caption">{localWon ? 'ЦЕЛЬ ДОСТИГНУТА' : localReady ? 'ГОТОВ' : 'ТВОЙ СЧЁТ'}</div>
         </div>
         <div className="versus">VS</div>
         <div className="score-player">
           <div className="player-avatar opponent-avatar">{remote?.name?.slice(0, 1).toUpperCase() || '?'}</div>
           <div className="player-name">{remote?.name || 'Ожидаем друга'}</div>
-          <div className="player-score">{remoteScore}<small> / {TARGET}</small></div>
-          <div className="score-bar opponent-bar"><span style={{ width: `${Math.min(100, remoteScore / TARGET * 100)}%` }}/></div>
+          <div className="player-score">{remoteScore}<small> / {target}</small></div>
+          <div className="score-bar opponent-bar"><span style={{ width: `${Math.min(100, remoteScore / target * 100)}%` }}/></div>
           <div className="player-caption">{remoteWon ? 'ЦЕЛЬ ДОСТИГНУТА' : remote ? remoteReady ? 'ГОТОВ' : 'ПОДКЛЮЧЁН' : 'НЕ В КОМНАТЕ'}</div>
         </div>
       </section>
+
+      {started && (
+        <section className="workout-timer-card">
+          <div>
+            <div className="eyebrow">ВРЕМЯ АКТИВНЫХ ОТЖИМАНИЙ · АВТОПАУЗА</div>
+            <div className="workout-timer-value">{formatDuration(activeDurationMs)}</div>
+          </div>
+          <span className={`timer-state ${timerActive ? 'active' : ''}`}>{timerActive ? '● АКТИВНО' : activeDurationMs > 0 ? 'ПАУЗА' : 'ОЖИДАНИЕ'}</span>
+        </section>
+      )}
 
       <section className="camera-card">
         <div className="camera-heading">
           <div><span className="eyebrow">ТВОЯ КАМЕРА</span><div className="camera-status">{cameraActive ? 'Распознавание активно' : 'Поставь телефон сбоку'}</div></div>
           <div className="camera-indicator">{cameraActive ? <span className="live-dot"/> : <Camera size={17}/>}</div>
         </div>
+        <div className="camera-switch-row">
+          <button className={`camera-mode-button ${cameraFacing === 'environment' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'environment') { if (cameraActive) void switchCamera(); else setCameraFacing('environment') } }}>Задняя</button>
+          <button className={`camera-mode-button ${cameraFacing === 'user' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'user') { if (cameraActive) void switchCamera(); else setCameraFacing('user') } }}>Передняя</button>
+          <button className="camera-cycle-button" onClick={() => void switchCamera()} disabled={cameraBusy} aria-label="Переключить камеру"><SwitchCamera size={16}/></button>
+        </div>
         <div className="video-frame">
-          <video ref={videoRef} className={cameraActive ? 'camera-video active' : 'camera-video'} playsInline muted />
+          <video ref={videoRef} className={`camera-video ${cameraActive ? 'active' : ''} ${cameraFacing === 'user' ? 'front-camera' : ''}`} playsInline muted />
           {!cameraActive && <div className="video-placeholder"><Camera size={35}/><span>Предпросмотр камеры появится здесь</span></div>}
           {cameraActive && <div className="camera-overlay"><span>{counterPhase === 'down' ? 'DOWN' : counterPhase === 'up' ? 'UP' : 'FINDING POSE'}</span>{angle !== null && <span>{Math.round(angle)}°</span>}</div>}
         </div>
         <p className="pose-status">{poseStatus}</p>
         {cameraError && <div className="error-box">{cameraError}</div>}
         {!cameraActive ? (
-          <button className="primary-button" onClick={startCamera} disabled={cameraBusy}>
+          <button className="primary-button" onClick={() => void startCamera()} disabled={cameraBusy}>
             {cameraBusy ? <><LoaderCircle className="spin" size={18}/> Запускаем…</> : <><Camera size={18}/> Включить камеру</>}
           </button>
         ) : (
@@ -447,7 +561,7 @@ function BattleRoom(props: BattleRoomProps) {
           {(localWon || remoteWon) ? (
             <div className="winner-banner"><Trophy size={25}/><strong>{localWon && remoteWon ? 'ОБА ДОСТИГЛИ ЦЕЛИ!' : localWon ? 'ТЫ ПОБЕДИЛ!' : `${remote?.name || 'СОПЕРНИК'} ПОБЕДИЛ!`}</strong><span>Результат: {localScore} — {remoteScore}</span></div>
           ) : (
-            <div className="live-banner"><span className="live-dot"/> МАТЧ ИДЁТ <span className="live-total">{total} / {TARGET * 2} всего</span></div>
+            <div className="live-banner"><span className="live-dot"/> МАТЧ ИДЁТ <span className="live-total">{total} / {target * 2} всего</span></div>
           )}
           <div className="action-row">
             <button className="secondary-button" onClick={onDemoRep} title="Тестовый счётчик без камеры">+1 тест</button>
@@ -459,11 +573,11 @@ function BattleRoom(props: BattleRoomProps) {
 
       {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Realtime ещё не подключён. Добавь URL и publishable key Supabase в файл .env, затем перезапусти проект.</span></div>}
       {connection === 'error' && <div className="error-box">Не удалось подключиться к комнате. Проверь настройки Supabase и интернет-соединение.</div>}
-      <section className="privacy-note"><ShieldCheck size={17}/><span>Видео обрабатывается на твоём устройстве. Друг получает только счёт и статус игрока.</span></section>
+      <section className="privacy-note"><ShieldCheck size={17}/><span>Подсчёт выполняется на твоём устройстве. Видео пока не передаётся сопернику.</span></section>
       {props.message && <div className="inline-message">{props.message}</div>}
       <footer className="safety-note">Это экспериментальный счётчик. Проверяйте технику выполнения самостоятельно, делайте перерывы и прекращайте упражнение при боли или головокружении.</footer>
       <button className="text-button" onClick={() => setShowSkeletonInfo(!showSkeletonInfo)}>{showSkeletonInfo ? 'Скрыть подсказки' : 'Как правильно поставить телефон?'}</button>
-      {showSkeletonInfo && <div className="hint-box">Поставь телефон на устойчивую поверхность сбоку от себя. Камера должна видеть плечо, локоть и запястье на протяжении всего движения. Полностью войди в кадр. На первой версии лучше считать только полные циклы движения.</div>}
+      {showSkeletonInfo && <div className="hint-box">Поставь телефон на устойчивую поверхность сбоку от себя. Камера должна видеть плечо, локоть и запястье на протяжении всего движения. Полностью войди в кадр. Счёт засчитывается после полного опускания и устойчивого возвращения в верхнюю позицию.</div>}
     </main>
   )
 }
