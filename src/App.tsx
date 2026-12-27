@@ -14,23 +14,33 @@ type RemotePlayer = PlayerState | null
 const DEFAULT_TARGET = 500
 const MIN_TARGET = 5
 const MAX_TARGET = 2000
-// sessionStorage gives every browser tab its own participant identity.
-// It survives refreshes in the same tab, but a copied invite opened in another
-// tab/browser is treated as a separate participant.
+// A persistent ID lets the same browser reclaim its seat after a tab is closed.
+// Different devices/browsers still receive different IDs. Cross-device host
+// recovery uses a separate high-entropy host token in a private recovery link.
 const makeId = () => {
-  const existing = sessionStorage.getItem('push-battle-player-id')
-  if (existing) return existing
+  const existing = localStorage.getItem('push-battle-player-id') || sessionStorage.getItem('push-battle-player-id')
+  if (existing) {
+    localStorage.setItem('push-battle-player-id', existing)
+    return existing
+  }
   const id = crypto.randomUUID()
-  sessionStorage.setItem('push-battle-player-id', id)
+  localStorage.setItem('push-battle-player-id', id)
   return id
 }
 const getInviteCode = () => new URLSearchParams(window.location.search).get('room')?.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || ''
+const getHostRecoveryToken = (roomCode: string) => {
+  if (!roomCode) return ''
+  const fromUrl = new URLSearchParams(window.location.search).get('host') || ''
+  return fromUrl || localStorage.getItem(`push-battle-host-token:${roomCode}`) || ''
+}
+const makeHostRecoveryToken = () => `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '')
 const makeRoomCode = () => Math.random().toString(36).slice(2, 8).toUpperCase()
 const cleanName = (name: string) => name.trim().slice(0, 18) || 'Игрок'
 
 export default function App() {
   const playerId = useMemo(makeId, [])
   const initialInviteCode = useMemo(getInviteCode, [])
+  const initialHostToken = useMemo(() => getHostRecoveryToken(initialInviteCode), [initialInviteCode])
   const savedName = localStorage.getItem('push-battle-name') || ''
   const [view, setView] = useState<View>(() => initialInviteCode ? (savedName.trim() ? 'room' : 'join') : 'home')
   const [playerName, setPlayerName] = useState(savedName)
@@ -38,7 +48,8 @@ export default function App() {
   const [targetInput, setTargetInput] = useState(String(DEFAULT_TARGET))
   const [matchTarget, setMatchTarget] = useState(DEFAULT_TARGET)
   const [roomCode, setRoomCode] = useState(initialInviteCode && savedName.trim() ? initialInviteCode : '')
-  const [isHost, setIsHost] = useState(Boolean(initialInviteCode && sessionStorage.getItem(`push-battle-host:${initialInviteCode}`) === '1'))
+  const [hostToken, setHostToken] = useState(initialHostToken)
+  const [isHost, setIsHost] = useState(Boolean(initialHostToken || (initialInviteCode && (sessionStorage.getItem(`push-battle-host:${initialInviteCode}`) === '1' || localStorage.getItem(`push-battle-host:${initialInviteCode}`) === '1'))))
   const [roomAdmitted, setRoomAdmitted] = useState(false)
   const [remote, setRemote] = useState<RemotePlayer>(null)
   const [localReady, setLocalReady] = useState(false)
@@ -49,13 +60,19 @@ export default function App() {
   const [connection, setConnection] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle')
   const [message, setMessage] = useState('')
   const [copied, setCopied] = useState(false)
+  const [hostRecoveryCopied, setHostRecoveryCopied] = useState(false)
   const channelRef = useRef<BattleChannel | null>(null)
   const localStateRef = useRef<PlayerState | null>(null)
   const matchTargetRef = useRef(matchTarget)
   useEffect(() => { matchTargetRef.current = matchTarget }, [matchTarget])
 
   const displayName = cleanName(playerName)
+  // Guest invite is safe to share with the opponent. Host recovery URL contains
+  // a private bearer token and must only be sent to the host's own device.
   const shareUrl = roomCode ? `${window.location.origin}${window.location.pathname}?room=${roomCode}` : ''
+  const hostRecoveryUrl = roomCode && hostToken
+    ? `${window.location.origin}${window.location.pathname}?room=${roomCode}&host=${encodeURIComponent(hostToken)}`
+    : ''
 
   const broadcast = useCallback(async (event: string, payload: Record<string, unknown>) => {
     const channel = channelRef.current
@@ -77,7 +94,7 @@ export default function App() {
     await broadcast('player_state', state as unknown as Record<string, unknown>)
   }, [broadcast, isHost, localReady, localScore, matchTarget, playerId, playerName])
 
-  const enterRoom = (code: string, host: boolean, requestedTarget = DEFAULT_TARGET) => {
+  const enterRoom = (code: string, host: boolean, requestedTarget = DEFAULT_TARGET, recoveryToken?: string) => {
     const normalized = code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
     if (!normalized) return
     if (!playerName.trim()) {
@@ -85,12 +102,24 @@ export default function App() {
       return
     }
     localStorage.setItem('push-battle-name', cleanName(playerName))
+    const target = host ? Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(requestedTarget))) : DEFAULT_TARGET
+    const token = host
+      ? (recoveryToken || localStorage.getItem(`push-battle-host-token:${normalized}`) || makeHostRecoveryToken())
+      : ''
+    if (host && token) localStorage.setItem(`push-battle-host-token:${normalized}`, token)
+    setHostToken(token)
     setRoomCode(normalized)
     setIsHost(host)
-    if (host) sessionStorage.setItem(`push-battle-host:${normalized}`, '1')
-    else sessionStorage.removeItem(`push-battle-host:${normalized}`)
+    if (host) {
+      sessionStorage.setItem(`push-battle-host:${normalized}`, '1')
+      localStorage.setItem(`push-battle-host:${normalized}`, '1')
+    } else {
+      sessionStorage.removeItem(`push-battle-host:${normalized}`)
+      localStorage.removeItem(`push-battle-host:${normalized}`)
+    }
     setRoomAdmitted(false)
-    setMatchTarget(host ? Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(requestedTarget))) : DEFAULT_TARGET)
+    matchTargetRef.current = target
+    setMatchTarget(target)
     setRemote(null)
     setRemoteReady(false)
     setLocalReady(false)
@@ -98,6 +127,8 @@ export default function App() {
     setLocalScore(0)
     setRemoteScore(0)
     setView('room')
+    // Keep the public guest link in the address bar. The private host recovery
+    // link is available via a separate button in the lobby.
     window.history.replaceState({}, '', `${window.location.pathname}?room=${normalized}`)
   }
 
@@ -119,14 +150,22 @@ export default function App() {
     setMessage('')
 
     const setupRoom = async () => {
-      // Reserve one of exactly two seats atomically in Postgres before joining
-      // the public Realtime channel. The SQL migration is included in the project.
-      const { data, error } = await client.rpc('join_push_battle_room', {
-        p_room_code: roomCode,
-        p_player_id: playerId,
-        p_player_name: cleanName(playerName),
-        p_is_host: isHost,
-      })
+      // Hosts create/reclaim seat 1 using a private recovery token. Guests use
+      // the regular invitation path and can only occupy seat 2.
+      const { data, error } = isHost && hostToken
+        ? await client.rpc('claim_push_battle_host_v4', {
+            p_room_code: roomCode,
+            p_player_id: playerId,
+            p_player_name: cleanName(playerName),
+            p_host_token: hostToken,
+            p_target_count: matchTargetRef.current,
+          })
+        : await client.rpc('join_push_battle_room', {
+            p_room_code: roomCode,
+            p_player_id: playerId,
+            p_player_name: cleanName(playerName),
+            p_is_host: isHost,
+          })
 
       if (cancelled) {
         const lateAdmission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean } | null
@@ -142,7 +181,7 @@ export default function App() {
         return
       }
 
-      const admission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean; seat?: number; reason?: string } | null
+      const admission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean; seat?: number; reason?: string; target_count?: number } | null
       if (!admission?.allowed) {
         setRoomAdmitted(false)
         setConnection('error')
@@ -151,6 +190,12 @@ export default function App() {
       }
 
       reserved = true
+      if (isHost && Number.isFinite(admission?.target_count)) {
+        const recoveredTarget = Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(admission.target_count || DEFAULT_TARGET)))
+        matchTargetRef.current = recoveredTarget
+        setMatchTarget(recoveredTarget)
+      }
+      if (isHost && hostToken) localStorage.setItem(`push-battle-host-token:${roomCode}`, hostToken)
       setRoomAdmitted(true)
       setView('room')
 
@@ -223,14 +268,33 @@ export default function App() {
         void client.rpc('leave_push_battle_room', { p_room_code: roomCode, p_player_id: playerId })
       }
     }
-  }, [roomCode, playerId, playerName, isHost])
+  }, [roomCode, playerId, playerName, isHost, hostToken])
 
   useEffect(() => {
     if (!roomCode || !roomAdmitted || !supabase) return
     const client = supabase
-    const heartbeat = window.setInterval(() => {
-      void client.rpc('heartbeat_push_battle_room', { p_room_code: roomCode, p_player_id: playerId })
-    }, 15000)
+    let heartbeatInFlight = false
+    const heartbeat = window.setInterval(async () => {
+      if (heartbeatInFlight) return
+      heartbeatInFlight = true
+      try {
+        const { data, error } = await client.rpc('heartbeat_push_battle_room', {
+          p_room_code: roomCode,
+          p_player_id: playerId,
+        })
+        if (!error && data === false) {
+          setRoomAdmitted(false)
+          setConnection('error')
+          setMessage('Эта комната уже открыта на другом устройстве. Это подключение больше не управляет матчем.')
+          const activeChannel = channelRef.current
+          channelRef.current = null
+          if (activeChannel) void client.removeChannel(activeChannel)
+          setView('full')
+        }
+      } finally {
+        heartbeatInFlight = false
+      }
+    }, 8000)
     return () => window.clearInterval(heartbeat)
   }, [roomCode, roomAdmitted, playerId])
 
@@ -279,6 +343,17 @@ export default function App() {
     }
   }
 
+  const copyHostRecovery = async () => {
+    if (!hostRecoveryUrl) return
+    try {
+      await navigator.clipboard.writeText(hostRecoveryUrl)
+      setHostRecoveryCopied(true)
+      window.setTimeout(() => setHostRecoveryCopied(false), 1800)
+    } catch {
+      setMessage('Не удалось скопировать ссылку переноса. Открой её вручную на другом устройстве: ' + hostRecoveryUrl)
+    }
+  }
+
   if (view === 'join') {
     return (
       <main className="page-shell home-shell">
@@ -294,8 +369,8 @@ export default function App() {
           <label className="field-label" htmlFor="invite-player-name">ТВОЁ ИМЯ</label>
           <input id="invite-player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
           <div className="invite-code-line">КОМНАТА <strong>{roomInput || '—'}</strong></div>
-          <button className="primary-button" onClick={() => enterRoom(roomInput, false)} disabled={!playerName.trim() || roomInput.trim().length < 4}>
-            Войти в лобби <span>→</span>
+          <button className="primary-button" onClick={() => enterRoom(roomInput, Boolean(hostToken), DEFAULT_TARGET, hostToken || undefined)} disabled={!playerName.trim() || roomInput.trim().length < 4}>
+            {hostToken ? 'Вернуться в своё лобби' : 'Войти в лобби'} <span>→</span>
           </button>
           {message && <p className="inline-message">{message}</p>}
           <button className="text-button" onClick={() => { setView('home'); setRoomCode(''); window.history.replaceState({}, '', window.location.pathname) }}>Создать своё соревнование</button>
@@ -315,7 +390,7 @@ export default function App() {
         <section className="setup-card invite-join-card">
           <div className="eyebrow"><Users size={15}/> СОРЕВНОВАНИЕ</div>
           <h1 className="invite-title">Комната<br/><span>занята.</span></h1>
-          <p className="hero-copy">В этой комнате уже есть два участника. Попроси создателя отправить новую ссылку после завершения текущего матча.</p>
+          <p className="hero-copy">{message || 'В этой комнате уже есть два участника. Попроси создателя отправить новую ссылку после завершения текущего матча.'}</p>
           <div className="invite-code-line">КОД КОМНАТЫ <strong>{roomCode}</strong></div>
           <button className="primary-button" onClick={leaveRoom}>На главную <span>→</span></button>
         </section>
@@ -328,6 +403,7 @@ export default function App() {
       <BattleRoom
         roomCode={roomCode}
         shareUrl={shareUrl}
+        hostRecoveryUrl={hostRecoveryUrl}
         isHost={isHost}
         name={displayName}
         remote={remote}
@@ -339,8 +415,10 @@ export default function App() {
         target={matchTarget}
         connection={connection}
         copied={copied}
+        hostRecoveryCopied={hostRecoveryCopied}
         message={message}
         onCopy={copyInvite}
+        onCopyHostRecovery={copyHostRecovery}
         onBack={leaveRoom}
         onReady={toggleReady}
         onStart={startBattle}
@@ -400,6 +478,7 @@ export default function App() {
 type BattleRoomProps = {
   roomCode: string
   shareUrl: string
+  hostRecoveryUrl: string
   isHost: boolean
   name: string
   remote: RemotePlayer
@@ -411,8 +490,10 @@ type BattleRoomProps = {
   target: number
   connection: 'idle' | 'connecting' | 'connected' | 'error'
   copied: boolean
+  hostRecoveryCopied: boolean
   message: string
   onCopy: () => void
+  onCopyHostRecovery: () => void
   onBack: () => void
   onReady: () => void
   onStart: () => void
@@ -430,8 +511,8 @@ function formatDuration(milliseconds: number): string {
 
 function BattleRoom(props: BattleRoomProps) {
   const {
-    roomCode, isHost, name, remote, localReady, remoteReady, started,
-    localScore, remoteScore, target, connection, copied, onCopy, onBack, onReady,
+    roomCode, hostRecoveryUrl, isHost, name, remote, localReady, remoteReady, started,
+    localScore, remoteScore, target, connection, copied, hostRecoveryCopied, onCopy, onCopyHostRecovery, onBack, onReady,
     onStart, onDemoRep, onScore, onReset,
   } = props
   const [cameraActive, setCameraActive] = useState(false)
@@ -543,10 +624,12 @@ function BattleRoom(props: BattleRoomProps) {
           const update = counterRef.current.update(result.landmarks?.[0])
           setAngle(update.angle)
           setCounterPhase(update.phase)
-          if (update.visible) {
-            setPoseStatus(update.phase === 'down' ? 'Нижняя позиция — возвращайся наверх.' : 'Положение распознано. Отжимайся!')
+          if (!update.visible) {
+            setPoseStatus('Не вижу руку. Покажи плечо, локоть и запястье.')
+          } else if (!update.bodyValid) {
+            setPoseStatus('Для подсчёта нужна планка: встань боком к камере и покажи корпус, бёдра, колени и стопы.')
           } else {
-            setPoseStatus('Не вижу руку. Отодвинь телефон и покажи плечо, локоть и запястье.')
+            setPoseStatus(update.phase === 'down' ? 'Нижняя позиция — возвращайся наверх.' : update.phase === 'finding' ? 'Займи верхнюю позицию отжимания.' : 'Положение распознано. Отжимайся!')
           }
 
           // Active-time timer: movement starts the timer; 3.5 seconds without
@@ -554,7 +637,7 @@ function BattleRoom(props: BattleRoomProps) {
           // excluded from the accumulated exercise time.
           const now = performance.now()
           const motion = motionTimerRef.current
-          if (startedRef.current && update.visible && update.angle !== null) {
+          if (startedRef.current && update.visible && update.bodyValid && update.angle !== null) {
             if (motion.lastAngle === null) {
               motion.lastAngle = update.angle
             } else if (Math.abs(update.angle - motion.lastAngle) >= 3.5) {
@@ -624,8 +707,13 @@ function BattleRoom(props: BattleRoomProps) {
           <div className="room-code">{roomCode}</div>
           <div className="muted-small">{connection === 'connected' ? 'Отправь другу ссылку или код' : 'Подключаем и резервируем место…'}</div>
         </div>
-        <button className="copy-button" onClick={onCopy} disabled={connection !== 'connected'}>{copied ? <Check size={17}/> : <Copy size={17}/>} {copied ? 'Скопировано' : connection === 'connected' ? 'Пригласить' : 'Подключаем…'}</button>
+        <div className="room-link-actions">
+          <button className="copy-button" onClick={onCopy} disabled={connection !== 'connected'}>{copied ? <Check size={17}/> : <Copy size={17}/>} {copied ? 'Скопировано' : connection === 'connected' ? 'Пригласить друга' : 'Подключаем…'}</button>
+          {isHost && <button className="copy-button recovery-copy-button" onClick={onCopyHostRecovery} disabled={connection !== 'connected' || !hostRecoveryUrl}>{hostRecoveryCopied ? <Check size={17}/> : <RefreshCw size={17}/>} {hostRecoveryCopied ? 'Ссылка готова' : 'Перенести на телефон'}</button>}
+        </div>
       </section>
+
+      {isHost && <p className="muted-small host-recovery-note">«Пригласить друга» — ссылка для соперника. «Перенести на телефон» — личная ссылка организатора, не отправляй её другу.</p>}
 
       <section className="scoreboard">
         <div className="score-player">
