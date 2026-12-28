@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import type { PendingRepEvent } from './repQueue'
 
 export type MatchStatus = 'waiting' | 'ready' | 'in_progress' | 'paused' | 'completed'
 
