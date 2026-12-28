@@ -14,6 +14,7 @@ type RemotePlayer = PlayerState | null
 const DEFAULT_TARGET = 500
 const MIN_TARGET = 5
 const MAX_TARGET = 2000
+
 // A persistent ID lets the same browser reclaim its seat after a tab is closed.
 // Different devices/browsers receive different IDs. Each participant also has
 // a separate high-entropy recovery token for transferring their own seat.
@@ -27,12 +28,15 @@ const makeId = () => {
   localStorage.setItem('push-battle-player-id', id)
   return id
 }
+
 const getInviteCode = () => new URLSearchParams(window.location.search).get('room')?.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || ''
+
 const getHostRecoveryToken = (roomCode: string) => {
   if (!roomCode) return ''
   const fromUrl = new URLSearchParams(window.location.search).get('host') || ''
   return fromUrl || localStorage.getItem(`push-battle-host-token:${roomCode}`) || ''
 }
+
 const getGuestRecoveryToken = (roomCode: string) => {
   if (!roomCode) return ''
   const params = new URLSearchParams(window.location.search)
@@ -40,6 +44,7 @@ const getGuestRecoveryToken = (roomCode: string) => {
   const fromUrl = urlRoom === roomCode ? (params.get('guest') || '') : ''
   return fromUrl || localStorage.getItem(`push-battle-guest-token:${roomCode}`) || ''
 }
+
 const makeRecoveryToken = () => `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '')
 const makeRoomCode = () => Math.random().toString(36).slice(2, 8).toUpperCase()
 const cleanName = (name: string) => name.trim().slice(0, 18) || 'Игрок'
@@ -73,6 +78,7 @@ export default function App() {
   const channelRef = useRef<BattleChannel | null>(null)
   const localStateRef = useRef<PlayerState | null>(null)
   const matchTargetRef = useRef(matchTarget)
+
   useEffect(() => { matchTargetRef.current = matchTarget }, [matchTarget])
 
   const displayName = cleanName(playerName)
@@ -173,6 +179,22 @@ export default function App() {
     window.history.replaceState({}, '', `${window.location.pathname}?room=${normalized}`)
   }
 
+  // Entering a room code on the same browser should reclaim the role already
+  // associated with that room. Host credentials take priority; otherwise the
+  // existing guest flow reuses this browser's saved guest recovery token.
+  const enterRoomByCode = () => {
+    const normalized = roomInput.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+    if (!normalized) return
+
+    const savedHostToken = localStorage.getItem(`push-battle-host-token:${normalized}`) || ''
+    if (savedHostToken) {
+      enterRoom(normalized, true, DEFAULT_TARGET, savedHostToken)
+      return
+    }
+
+    enterRoom(normalized, false)
+  }
+
   useEffect(() => {
     if (!roomCode) return
     if (!isHost && !guestToken) return
@@ -216,7 +238,6 @@ export default function App() {
         }
         return
       }
-
       if (error) {
         setConnection('error')
         setMessage(`Не удалось проверить место в комнате. Проверь, что SQL-настройка PUSH BATTLE выполнена в Supabase. Детали: ${error.message}`)
@@ -230,7 +251,6 @@ export default function App() {
         setView('full')
         return
       }
-
       reserved = true
       if (isHost && Number.isFinite(admission?.target_count)) {
         const recoveredTarget = Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(admission.target_count || DEFAULT_TARGET)))
@@ -240,12 +260,10 @@ export default function App() {
       if (isHost && hostToken) localStorage.setItem(`push-battle-host-token:${roomCode}`, hostToken)
       setRoomAdmitted(true)
       setView('room')
-
       channel = client.channel(`push-battle:${roomCode}`, {
         config: { broadcast: { self: false }, private: false },
       })
       channelRef.current = channel
-
       channel
         .on('broadcast', { event: 'player_state' }, ({ payload }) => {
           const state = payload as PlayerState
@@ -297,7 +315,6 @@ export default function App() {
     }
 
     void setupRoom()
-
     return () => {
       cancelled = true
       if (channel) {
@@ -502,7 +519,7 @@ export default function App() {
         <label className="field-label" htmlFor="room-code">КОД ДРУГА</label>
         <div className="join-row">
           <input id="room-code" className="text-input code-input" value={roomInput} onChange={(e) => setRoomInput(e.target.value.toUpperCase().slice(0, 8))} placeholder="ABC123" maxLength={8}/>
-          <button className="secondary-button" onClick={() => enterRoom(roomInput, false)} disabled={!playerName.trim() || roomInput.trim().length < 4}>Войти</button>
+          <button className="secondary-button" onClick={enterRoomByCode} disabled={!playerName.trim() || roomInput.trim().length < 4}>Войти</button>
         </div>
         {message && <p className="inline-message">{message}</p>}
       </section>
@@ -655,7 +672,6 @@ function BattleRoom(props: BattleRoomProps) {
       lastVideoTimeRef.current = -1
       setCameraActive(true)
       setPoseStatus('Встань боком к камере и займи верхнюю позицию.')
-
       const loop = () => {
         const video = videoRef.current
         const model = landmarkerRef.current
@@ -671,7 +687,6 @@ function BattleRoom(props: BattleRoomProps) {
           } else {
             setPoseStatus(update.phase === 'down' ? 'Нижняя позиция — возвращайся наверх.' : update.phase === 'finding' ? 'Займи верхнюю позицию отжимания.' : 'Положение распознано. Отжимайся!')
           }
-
           // Active-time timer: movement starts the timer; 3.5 seconds without
           // meaningful angle change pauses it. The final idle grace period is
           // excluded from the accumulated exercise time.
@@ -701,7 +716,6 @@ function BattleRoom(props: BattleRoomProps) {
             }
             setTimerActive(motion.segmentStartedAt !== null && isMoving)
           }
-
           if (startedRef.current && scoreRef.current < target && update.count !== scoreRef.current) {
             const safeScore = Math.min(target, update.count)
             scoreRef.current = safeScore
@@ -740,7 +754,6 @@ function BattleRoom(props: BattleRoomProps) {
         <div className="room-brand"><span className="brand-mark small"><Dumbbell size={15}/></span><span>PUSH BATTLE</span></div>
         <div className={`connection-pill ${connection}`}><span className="status-dot"/>{connection === 'connected' ? 'LIVE' : connection === 'connecting' ? 'CONNECTING' : connection === 'error' ? 'ERROR' : 'OFFLINE'}</div>
       </header>
-
       <section className="room-code-card">
         <div>
           <div className="eyebrow">КОМНАТА СОРЕВНОВАНИЯ</div>
@@ -752,9 +765,7 @@ function BattleRoom(props: BattleRoomProps) {
           <button className="copy-button recovery-copy-button" onClick={onCopyRecovery} disabled={connection !== 'connected' || !recoveryUrl}>{recoveryCopied ? <Check size={17}/> : <RefreshCw size={17}/>} {recoveryCopied ? 'Ссылка готова' : 'Перенести на другое устройство'}</button>
         </div>
       </section>
-
       <p className="muted-small host-recovery-note">«Пригласить друга» — общая ссылка для соперника. «Перенести на другое устройство» — твоя личная ссылка. Не отправляй её другому игроку.</p>
-
       <section className="scoreboard">
         <div className="score-player">
           <div className="player-avatar self-avatar">{name.slice(0, 1).toUpperCase()}</div>
@@ -772,7 +783,6 @@ function BattleRoom(props: BattleRoomProps) {
           <div className="player-caption">{remoteWon ? 'ЦЕЛЬ ДОСТИГНУТА' : remote ? remoteReady ? 'ГОТОВ' : 'ПОДКЛЮЧЁН' : 'НЕ В КОМНАТЕ'}</div>
         </div>
       </section>
-
       {started && (
         <section className="workout-timer-card">
           <div>
@@ -782,7 +792,6 @@ function BattleRoom(props: BattleRoomProps) {
           <span className={`timer-state ${timerActive ? 'active' : ''}`}>{timerActive ? '● АКТИВНО' : activeDurationMs > 0 ? 'ПАУЗА' : 'ОЖИДАНИЕ'}</span>
         </section>
       )}
-
       <section className="camera-card">
         <div className="camera-heading">
           <div><span className="eyebrow">ТВОЯ КАМЕРА</span><div className="camera-status">{cameraActive ? 'Распознавание активно' : 'Поставь телефон сбоку'}</div></div>
@@ -810,7 +819,6 @@ function BattleRoom(props: BattleRoomProps) {
           <button className="secondary-button full-width" onClick={stopCamera}><VideoOff size={17}/> Выключить камеру</button>
         )}
       </section>
-
       {!started ? (
         <section className="ready-card">
           <div className="ready-status-row"><div className={`ready-check ${localReady ? 'done' : ''}`}>{localReady && <Check size={15}/>}</div><span>Ты готов</span><strong>{localReady ? 'ДА' : 'НЕТ'}</strong></div>
@@ -835,7 +843,6 @@ function BattleRoom(props: BattleRoomProps) {
           <p className="muted-small centered">Кнопка +1 — только для проверки связи, не для официального результата.</p>
         </section>
       )}
-
       {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Realtime ещё не подключён. Добавь URL и publishable key Supabase в файл .env, затем перезапусти проект.</span></div>}
       {connection === 'error' && <div className="error-box">Не удалось подключиться к комнате. Проверь настройки Supabase и интернет-соединение.</div>}
       <section className="privacy-note"><ShieldCheck size={17}/><span>Подсчёт выполняется на твоём устройстве. Видео пока не передаётся сопернику.</span></section>
