@@ -70,6 +70,24 @@ const getGuestRecoveryToken = (roomCode: string) => {
   return fromUrl || localStorage.getItem(`push-battle-guest-token:${roomCode}`) || ''
 }
 
+const getLastStoredRoomCode = () => {
+  const saved = (localStorage.getItem('push-battle-last-room-code') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+  if (saved) return saved
+  for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+    const key = localStorage.key(index) || ''
+    const prefix = key.startsWith('push-battle-host-token:')
+      ? 'push-battle-host-token:'
+      : key.startsWith('push-battle-guest-token:')
+        ? 'push-battle-guest-token:'
+        : ''
+    if (prefix) {
+      const code = key.slice(prefix.length).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+      if (code) return code
+    }
+  }
+  return ''
+}
+
 const makeRecoveryToken = () => `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '')
 const makeRoomCode = () => Math.random().toString(36).slice(2, 8).toUpperCase()
 const cleanName = (name: string) => name.trim().slice(0, 18) || 'Игрок'
@@ -83,7 +101,7 @@ export default function App() {
   const [view, setView] = useState<View>(() => initialInviteCode ? (savedName.trim() ? 'room' : 'join') : 'home')
   const [playerName, setPlayerName] = useState(savedName)
   const [roomInput, setRoomInput] = useState(initialInviteCode)
-  const [lastRoomCode, setLastRoomCode] = useState(() => localStorage.getItem('push-battle-last-room-code') || '')
+  const [lastRoomCode, setLastRoomCode] = useState(getLastStoredRoomCode)
   const [targetInput, setTargetInput] = useState(String(DEFAULT_TARGET))
   const [matchTarget, setMatchTarget] = useState(DEFAULT_TARGET)
   const [roomCode, setRoomCode] = useState(initialInviteCode && savedName.trim() ? initialInviteCode : '')
