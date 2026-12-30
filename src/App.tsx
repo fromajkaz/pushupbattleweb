@@ -83,6 +83,7 @@ export default function App() {
   const [view, setView] = useState<View>(() => initialInviteCode ? (savedName.trim() ? 'room' : 'join') : 'home')
   const [playerName, setPlayerName] = useState(savedName)
   const [roomInput, setRoomInput] = useState(initialInviteCode)
+  const [lastRoomCode, setLastRoomCode] = useState(() => localStorage.getItem('push-battle-last-room-code') || '')
   const [targetInput, setTargetInput] = useState(String(DEFAULT_TARGET))
   const [matchTarget, setMatchTarget] = useState(DEFAULT_TARGET)
   const [roomCode, setRoomCode] = useState(initialInviteCode && savedName.trim() ? initialInviteCode : '')
@@ -127,6 +128,12 @@ export default function App() {
   useEffect(() => {
     if (roomCode && !isHost && guestToken) localStorage.setItem(`push-battle-guest-token:${roomCode}`, guestToken)
   }, [roomCode, isHost, guestToken])
+
+  useEffect(() => {
+    if (!roomCode) return
+    localStorage.setItem('push-battle-last-room-code', roomCode)
+    setLastRoomCode(roomCode)
+  }, [roomCode])
 
   // Remove private bearer tokens from the address bar after reading them.
   useEffect(() => {
@@ -301,6 +308,8 @@ export default function App() {
       setMessage('Сначала введи своё имя.')
       return
     }
+    localStorage.setItem('push-battle-last-room-code', normalized)
+    setLastRoomCode(normalized)
     localStorage.setItem('push-battle-name', cleanName(playerName))
     const target = host ? Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(requestedTarget))) : DEFAULT_TARGET
     const token = host ? (recoveryToken || localStorage.getItem(`push-battle-host-token:${normalized}`) || makeRecoveryToken()) : ''
@@ -341,6 +350,19 @@ export default function App() {
     const savedHostToken = localStorage.getItem(`push-battle-host-token:${normalized}`) || ''
     if (savedHostToken) enterRoom(normalized, true, DEFAULT_TARGET, savedHostToken)
     else enterRoom(normalized, false)
+  }
+
+  const returnToLastRoom = () => {
+    const normalized = lastRoomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+    if (!normalized) return
+    const savedHostToken = localStorage.getItem(`push-battle-host-token:${normalized}`) || ''
+    const savedGuestToken = localStorage.getItem(`push-battle-guest-token:${normalized}`) || ''
+    if (savedHostToken) enterRoom(normalized, true, DEFAULT_TARGET, savedHostToken)
+    else if (savedGuestToken) enterRoom(normalized, false, DEFAULT_TARGET, savedGuestToken)
+    else {
+      setRoomInput(normalized)
+      setMessage('На этом устройстве не найден ключ доступа к этому лобби. Попроси личную ссылку восстановления.')
+    }
   }
 
   useEffect(() => {
@@ -668,6 +690,13 @@ export default function App() {
         <p className="hero-copy">Брось вызов другу. Камера считает повторения, а счёт обновляется у вас обоих в реальном времени.</p>
       </section>
       <section className="setup-card">
+        {lastRoomCode && <div className="last-room-card">
+          <div className="last-room-info">
+            <span className="last-room-label">ПОСЛЕДНЕЕ ЛОББИ</span>
+            <strong>{lastRoomCode}</strong>
+          </div>
+          <button className="secondary-button" onClick={returnToLastRoom} disabled={!playerName.trim()}>Вернуться</button>
+        </div>}
         <div className="card-heading"><Users size={18}/><span>Создать соревнование</span></div>
         <label className="field-label" htmlFor="player-name">ТВОЁ ИМЯ</label>
         <input id="player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
