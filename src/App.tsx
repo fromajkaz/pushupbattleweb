@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft, Camera, Check, Copy, Dumbbell, LoaderCircle, Pause,
-  LockKeyhole, Play, RefreshCw, ShieldCheck, Trophy, Users, VideoOff,
+  Download, LockKeyhole, Play, RefreshCw, Share2, ShieldCheck, Trophy, Users, VideoOff,
   Wifi, WifiOff, SwitchCamera,
 } from 'lucide-react'
 import type { PoseLandmarker } from '@mediapipe/tasks-vision'
@@ -110,6 +110,7 @@ export default function App() {
   const [isHost, setIsHost] = useState(Boolean(initialHostToken || (!initialGuestToken && initialInviteCode && (sessionStorage.getItem(`push-battle-host:${initialInviteCode}`) === '1' || localStorage.getItem(`push-battle-host:${initialInviteCode}`) === '1'))))
   const [roomAdmitted, setRoomAdmitted] = useState(false)
   const [remote, setRemote] = useState<RemotePlayer>(null)
+  const [remoteName, setRemoteName] = useState('')
   const [localReady, setLocalReady] = useState(false)
   const [remoteReady, setRemoteReady] = useState(false)
   const [matchStatus, setMatchStatus] = useState<MatchStatus>('waiting')
@@ -204,6 +205,7 @@ export default function App() {
       isHost: snapshot.your_seat === 2,
       updatedAt: Date.now(),
     } : null)
+    if (opponentName) setRemoteName(opponentName)
   }, [])
 
   const syncMatch = useCallback(async (): Promise<MatchSnapshot | null> => {
@@ -353,6 +355,7 @@ export default function App() {
     matchTargetRef.current = target
     setMatchTarget(target)
     setRemote(null)
+    setRemoteName('')
     setRemoteReady(false)
     setLocalReady(false)
     setLocalScore(0)
@@ -585,6 +588,7 @@ export default function App() {
     setRoomCode('')
     setRoomAdmitted(false)
     setRemote(null)
+    setRemoteName('')
     setConnection('idle')
     setMatchStatus('waiting')
     setMatchId('')
@@ -667,6 +671,7 @@ export default function App() {
         isHost={isHost}
         name={displayName}
         remote={remote}
+        remoteName={remoteName}
         localReady={localReady}
         remoteReady={remoteReady}
         started={started}
@@ -755,6 +760,7 @@ type BattleRoomProps = {
   isHost: boolean
   name: string
   remote: RemotePlayer
+  remoteName: string
   localReady: boolean
   remoteReady: boolean
   started: boolean
@@ -788,9 +794,131 @@ function formatDuration(milliseconds: number): string {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
+type ResultCardData = {
+  playerName: string
+  opponentName: string
+  playerScore: number
+  opponentScore: number
+  target: number
+  outcome: string
+  appUrl: string
+}
+
+async function createResultCardFile(data: ResultCardData): Promise<File> {
+  const canvas = document.createElement('canvas')
+  canvas.width = 1080
+  canvas.height = 1920
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('Не удалось подготовить изображение.')
+
+  const roundedRect = (x: number, y: number, width: number, height: number, radius: number) => {
+    context.beginPath()
+    context.moveTo(x + radius, y)
+    context.arcTo(x + width, y, x + width, y + height, radius)
+    context.arcTo(x + width, y + height, x, y + height, radius)
+    context.arcTo(x, y + height, x, y, radius)
+    context.arcTo(x, y, x + width, y, radius)
+    context.closePath()
+  }
+
+  const background = context.createLinearGradient(0, 0, 1080, 1920)
+  background.addColorStop(0, '#171a1d')
+  background.addColorStop(1, '#101113')
+  context.fillStyle = background
+  context.fillRect(0, 0, 1080, 1920)
+
+  roundedRect(56, 64, 968, 1792, 46)
+  context.fillStyle = '#1b1e22'
+  context.fill()
+  context.strokeStyle = '#30343a'
+  context.lineWidth = 2
+  context.stroke()
+  roundedRect(56, 64, 968, 14, 8)
+  context.fillStyle = '#c9f36a'
+  context.fill()
+
+  context.textAlign = 'center'
+  context.fillStyle = '#c9f36a'
+  context.font = "700 30px 'Space Grotesk', sans-serif"
+  context.fillText('PUSH BATTLE', 540, 184)
+  context.fillStyle = '#a8ad9a'
+  context.font = "800 22px 'DM Sans', sans-serif"
+  context.letterSpacing = '4px'
+  context.fillText('ДУЭЛЬ ЗАВЕРШЕНА', 540, 284)
+  context.letterSpacing = '0px'
+
+  context.fillStyle = '#f5f5f4'
+  context.font = "700 48px 'Space Grotesk', sans-serif"
+  context.fillText(data.outcome.toUpperCase(), 540, 400, 850)
+
+  const drawPlayerCard = (x: number, playerName: string, score: number, accent: string) => {
+    roundedRect(x, 512, 422, 548, 28)
+    context.fillStyle = '#22252a'
+    context.fill()
+    context.strokeStyle = '#34383e'
+    context.lineWidth = 2
+    context.stroke()
+    context.fillStyle = accent
+    context.beginPath()
+    context.arc(x + 211, 622, 50, 0, Math.PI * 2)
+    context.fill()
+    context.fillStyle = '#151719'
+    context.font = "700 36px 'Space Grotesk', sans-serif"
+    context.fillText(playerName.slice(0, 1).toUpperCase(), x + 211, 634)
+    context.fillStyle = '#d1d4d7'
+    context.font = "600 30px 'DM Sans', sans-serif"
+    context.fillText(playerName, x + 211, 730, 360)
+    context.fillStyle = '#f5f5f4'
+    context.font = "700 132px 'Space Grotesk', sans-serif"
+    context.fillText(String(score), x + 211, 900)
+    context.fillStyle = '#8d949a'
+    context.font = "700 20px 'DM Sans', sans-serif"
+    context.fillText('ОТЖИМАНИЙ', x + 211, 948)
+    roundedRect(x + 52, 992, 318, 12, 6)
+    context.fillStyle = '#373b40'
+    context.fill()
+    roundedRect(x + 52, 992, Math.max(12, 318 * Math.min(1, score / data.target)), 12, 6)
+    context.fillStyle = accent
+    context.fill()
+  }
+
+  drawPlayerCard(108, data.playerName, data.playerScore, '#c9f36a')
+  drawPlayerCard(550, data.opponentName, data.opponentScore, '#78a9e9')
+  context.fillStyle = '#7c828a'
+  context.font = "800 26px 'Space Grotesk', sans-serif"
+  context.fillText('VS', 540, 792)
+  context.fillStyle = '#a4a8ad'
+  context.font = "600 24px 'DM Sans', sans-serif"
+  context.fillText(`ЦЕЛЬ: ${data.target} НА КАЖДОГО`, 540, 1128)
+
+  roundedRect(108, 1216, 864, 390, 30)
+  context.fillStyle = '#20271a'
+  context.fill()
+  context.strokeStyle = '#3a4b28'
+  context.stroke()
+  context.fillStyle = '#c9f36a'
+  context.font = "700 46px 'Space Grotesk', sans-serif"
+  context.fillText('СМОЖЕШЬ ПОБИТЬ', 540, 1358)
+  context.fillText('ЭТОТ РЕЗУЛЬТАТ?', 540, 1422)
+  context.fillStyle = '#c4c7cb'
+  context.font = "600 27px 'DM Sans', sans-serif"
+  context.fillText('Создай свою дуэль с другом', 540, 1510)
+  context.fillStyle = '#a7b493'
+  context.font = "700 24px 'DM Sans', sans-serif"
+  context.fillText(data.appUrl, 540, 1560, 790)
+
+  context.fillStyle = '#727980'
+  context.font = "600 20px 'DM Sans', sans-serif"
+  context.fillText('КАМЕРА СЧИТАЕТ · ВИДЕО ОСТАЁТСЯ НА УСТРОЙСТВЕ', 540, 1740, 840)
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+  if (!blob) throw new Error('Не удалось сохранить карточку.')
+  return new File([blob], 'push-battle-result.png', { type: 'image/png' })
+}
+
 function BattleRoom(props: BattleRoomProps) {
   const {
-    roomCode, recoveryUrl, isHost, name, remote, localReady, remoteReady, started, isLive, matchStatus,
+    roomCode, recoveryUrl, isHost, name, remote, remoteName, localReady, remoteReady, started, isLive, matchStatus,
     localScore, remoteScore, target, connection, copied, recoveryCopied, onCopy, onCopyRecovery, onBack, onReady,
     onStart, onPause, onResume, onDemoRep, onScore, onReset, staleOutboxCount, onClearStaleOutbox,
   } = props
@@ -806,6 +934,8 @@ function BattleRoom(props: BattleRoomProps) {
   const [angle, setAngle] = useState<number | null>(null)
   const [counterPhase, setCounterPhase] = useState<'up' | 'down' | 'finding'>('finding')
   const [showSkeletonInfo, setShowSkeletonInfo] = useState(false)
+  const [resultActionBusy, setResultActionBusy] = useState(false)
+  const [resultActionMessage, setResultActionMessage] = useState('')
   const videoRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const landmarkerRef = useRef<PoseLandmarker | null>(null)
@@ -980,6 +1110,88 @@ function BattleRoom(props: BattleRoomProps) {
   const localWon = localScore >= target
   const remoteWon = remoteScore >= target
   const bothReady = Boolean(remote) && localReady && remoteReady
+  const opponentName = remote?.name || remoteName || 'Соперник'
+  const resultOutcome = localWon && remoteWon
+    ? 'Оба достигли цели'
+    : localWon
+      ? `Победа: ${name}`
+      : remoteWon
+        ? `Победа: ${opponentName}`
+        : 'Матч завершён'
+  const appUrl = `${window.location.origin}${window.location.pathname}`
+  const resultCaption = `${name} ${localScore} — ${remoteScore} ${opponentName}. Сможешь побить результат? ${appUrl}`
+
+  useEffect(() => {
+    if (matchStatus !== 'completed') setResultActionMessage('')
+  }, [matchStatus])
+
+  const getResultCardFile = () => createResultCardFile({
+    playerName: name,
+    opponentName,
+    playerScore: localScore,
+    opponentScore: remoteScore,
+    target,
+    outcome: resultOutcome,
+    appUrl: window.location.host,
+  })
+
+  const downloadResultFile = (file: File) => {
+    const url = URL.createObjectURL(file)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = file.name
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const downloadResultCard = async () => {
+    setResultActionBusy(true)
+    setResultActionMessage('')
+    try {
+      const file = await getResultCardFile()
+      downloadResultFile(file)
+      setResultActionMessage('Карточка сохранена. Можно добавить её к посту в TikTok.')
+    } catch (error) {
+      setResultActionMessage(error instanceof Error ? error.message : 'Не удалось сохранить карточку.')
+    } finally {
+      setResultActionBusy(false)
+    }
+  }
+
+  const shareResultCard = async () => {
+    setResultActionBusy(true)
+    setResultActionMessage('')
+    try {
+      const file = await getResultCardFile()
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        try {
+          await navigator.share({
+            files: [file],
+            title: 'Результат Push Battle',
+            text: resultCaption,
+          })
+          setResultActionMessage('Карточка отправлена.')
+          return
+        } catch (error) {
+          if (error instanceof DOMException && error.name === 'AbortError') return
+        }
+      }
+
+      downloadResultFile(file)
+      try {
+        await navigator.clipboard.writeText(resultCaption)
+        setResultActionMessage('Карточка скачана, подпись и ссылка скопированы.')
+      } catch {
+        setResultActionMessage(`Карточка скачана. Ссылка для подписи: ${appUrl}`)
+      }
+    } catch (error) {
+      setResultActionMessage(error instanceof Error ? error.message : 'Не удалось подготовить результат.')
+    } finally {
+      setResultActionBusy(false)
+    }
+  }
 
   return (
     <main className="page-shell room-shell">
@@ -1011,12 +1223,44 @@ function BattleRoom(props: BattleRoomProps) {
         <div className="versus">VS</div>
         <div className="score-player">
           <div className="player-avatar opponent-avatar">{remote?.name?.slice(0, 1).toUpperCase() || '?'}</div>
-          <div className="player-name">{remote?.name || 'Ожидаем друга'}</div>
+          <div className="player-name">{remote?.name || remoteName || 'Ожидаем друга'}</div>
           <div className="player-score">{remoteScore}<small> / {target}</small></div>
           <div className="score-bar opponent-bar"><span style={{ width: `${Math.min(100, remoteScore / target * 100)}%` }}/></div>
           <div className="player-caption">{remoteWon ? 'ЦЕЛЬ ДОСТИГНУТА' : remote ? remoteReady ? 'ГОТОВ' : 'ПОДКЛЮЧЁН' : 'НЕ В КОМНАТЕ'}</div>
         </div>
       </section>
+      {matchStatus === 'completed' && <section className="result-share-section" aria-label="Карточка результата матча">
+        <div className="result-share-card">
+          <div className="result-card-kicker"><Trophy size={15}/> ДУЭЛЬ ЗАВЕРШЕНА</div>
+          <h2>{resultOutcome}</h2>
+          <div className="result-share-score">
+            <div className="result-share-player self-result">
+              <span>{name}</span>
+              <strong>{localScore}</strong>
+              <small>отжиманий</small>
+            </div>
+            <div className="result-share-versus">VS</div>
+            <div className="result-share-player opponent-result">
+              <span>{opponentName}</span>
+              <strong>{remoteScore}</strong>
+              <small>отжиманий</small>
+            </div>
+          </div>
+          <div className="result-share-target">ЦЕЛЬ: {target} НА КАЖДОГО</div>
+          <div className="result-share-cta">Сможешь побить этот результат?</div>
+          <div className="result-share-url">{window.location.host}</div>
+        </div>
+        <div className="result-action-row">
+          <button className="primary-button" onClick={() => void shareResultCard()} disabled={resultActionBusy}>
+            {resultActionBusy ? <><LoaderCircle className="spin" size={17}/> Готовим…</> : <><Share2 size={17}/> Поделиться результатом</>}
+          </button>
+          <button className="secondary-button" onClick={() => void downloadResultCard()} disabled={resultActionBusy} aria-label="Скачать карточку результата">
+            <Download size={17}/><span>Скачать</span>
+          </button>
+        </div>
+        <p className="muted-small centered">На телефоне можно отправить карточку сразу. Если она скачалась, добавь её к публикации.</p>
+        {resultActionMessage && <p className="result-action-message" role="status">{resultActionMessage}</p>}
+      </section>}
       {started && (
         <section className="workout-timer-card">
           <div>
