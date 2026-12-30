@@ -14,6 +14,7 @@
 - Realtime событие `match_updated` инициирует перечитывание доверенного snapshot из PostgreSQL. Realtime не задаёт счёт.
 - События предыдущего `match_id` отображаются как конфликт и не переносятся автоматически. Очистка старых событий сохраняет локальную очередь текущего матча.
 - В SQL удалена логика автопаузы при удалении/истечении heartbeat. Только явная пауза или leave action ставит матч на паузу.
+- Исправлена остановка счётчика после запуска камеры до старта матча: цикл камеры теперь читает актуальные callback и цель из refs вместо устаревших значений первого render.
 - Обновлены паспорт и инструкция, подготовлен финальный файл `PUSH_BATTLE_V5_2_MATCH_PERSISTENCE.sql`.
 - Supabase V5.2 migration применена 30 декабря. Новые таблицы имеют RLS; прямые `anon` SELECT/INSERT и `authenticated` SELECT запрещены. Новые RPC появились с ожидаемыми сигнатурами и ACL.
 
@@ -24,6 +25,7 @@
 - `src/lib/poseCounter.ts` не менялся.
 - Read-only сверка подтвердила room/player колонки, primary keys и legacy RPC до миграции.
 - Supabase Security Advisor сообщает об anon-доступе к `SECURITY DEFINER` RPC. Это ожидаемо для гостевого API без Supabase Auth; новые V5.2 RPC проверяют recovery token. Advisor также показывает старый `join_push_battle_room` и V5.1 trigger helper с legacy grants; hardening отложен до перехода клиентских копий.
+- Перед исправлением Supabase логи показывали успешные room/ready/start RPC, но ни одного запроса `record_push_battle_rep_v1` за 15 минут; после исправления build прошёл.
 - Два браузера/устройства, закрытие страницы, offline outbox, guest token transfer, pause/resume и reset не проверялись end-to-end.
 - GitHub push выполнен; Vercel deployment не проверялся.
 

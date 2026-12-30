@@ -767,6 +767,10 @@ function BattleRoom(props: BattleRoomProps) {
   const lastVideoTimeRef = useRef(-1)
   const scoreRef = useRef(localScore)
   const startedRef = useRef(started)
+  const onScoreRef = useRef(onScore)
+  const targetRef = useRef(target)
+  onScoreRef.current = onScore
+  targetRef.current = target
   const motionTimerRef = useRef({
     accumulatedMs: 0,
     segmentStartedAt: null as number | null,
@@ -899,10 +903,10 @@ function BattleRoom(props: BattleRoomProps) {
             }
             setTimerActive(motion.segmentStartedAt !== null && isMoving)
           }
-          if (startedRef.current && scoreRef.current < target && update.count !== scoreRef.current) {
-            const safeScore = Math.min(target, update.count)
+          if (startedRef.current && scoreRef.current < targetRef.current && update.count !== scoreRef.current) {
+            const safeScore = Math.min(targetRef.current, update.count)
             scoreRef.current = safeScore
-            onScore(safeScore)
+            onScoreRef.current(safeScore)
           }
         }
         rafRef.current = requestAnimationFrame(loop)
