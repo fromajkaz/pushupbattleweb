@@ -1,15 +1,40 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, Camera, Check, Copy, Dumbbell, LoaderCircle,
+  ArrowLeft, Camera, Check, Copy, Dumbbell, LoaderCircle, Pause,
   LockKeyhole, Play, RefreshCw, ShieldCheck, Trophy, Users, VideoOff,
   Wifi, WifiOff, SwitchCamera,
 } from 'lucide-react'
 import type { PoseLandmarker } from '@mediapipe/tasks-vision'
 import { createPoseLandmarker, PushupRepCounter } from './lib/poseCounter'
 import { isSupabaseConfigured, supabase, type BattleChannel, type PlayerState } from './lib/supabase'
+import { clearRepEventsForRoom, enqueueRepEvent, getRepEventsForRoom, removeRepEvent } from './lib/repOutbox'
 
 type View = 'home' | 'join' | 'room' | 'full'
 type RemotePlayer = PlayerState | null
+type MatchStatus = 'waiting' | 'ready' | 'in_progress' | 'paused' | 'completed'
+type MatchSnapshot = {
+  room_code: string
+  match_id: string
+  status: MatchStatus
+  target_count: number
+  host_score: number
+  guest_score: number
+  host_ready: boolean
+  guest_ready: boolean
+  host_name: string
+  guest_name: string | null
+  host_connected: boolean
+  guest_connected: boolean
+  winner_seat: number | null
+  version: number
+  your_seat: number
+}
+
+const asSnapshot = (value: unknown): MatchSnapshot | null => {
+  const row = Array.isArray(value) ? value[0] : value
+  if (!row || typeof row !== 'object' || !('match_id' in row)) return null
+  return row as MatchSnapshot
+}
 
 const DEFAULT_TARGET = 500
 const MIN_TARGET = 5
@@ -68,7 +93,9 @@ export default function App() {
   const [remote, setRemote] = useState<RemotePlayer>(null)
   const [localReady, setLocalReady] = useState(false)
   const [remoteReady, setRemoteReady] = useState(false)
-  const [started, setStarted] = useState(false)
+  const [matchStatus, setMatchStatus] = useState<MatchStatus>('waiting')
+  const [matchId, setMatchId] = useState('')
+  const [staleOutboxCount, setStaleOutboxCount] = useState(0)
   const [localScore, setLocalScore] = useState(0)
   const [remoteScore, setRemoteScore] = useState(0)
   const [connection, setConnection] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle')
@@ -76,12 +103,19 @@ export default function App() {
   const [copied, setCopied] = useState(false)
   const [recoveryCopied, setRecoveryCopied] = useState(false)
   const channelRef = useRef<BattleChannel | null>(null)
-  const localStateRef = useRef<PlayerState | null>(null)
   const matchTargetRef = useRef(matchTarget)
+  const matchIdRef = useRef('')
+  const localScoreRef = useRef(0)
+  const repAppendRef = useRef<Promise<void>>(Promise.resolve())
+  const flushInFlightRef = useRef<Promise<void> | null>(null)
+  const syncMatchRef = useRef<() => Promise<MatchSnapshot | null>>(async () => null)
+  const flushOutboxRef = useRef<() => Promise<void>>(async () => undefined)
+
+  const started = matchStatus === 'in_progress' || matchStatus === 'paused' || matchStatus === 'completed'
+  const isLive = matchStatus === 'in_progress'
+  const displayName = cleanName(playerName)
 
   useEffect(() => { matchTargetRef.current = matchTarget }, [matchTarget])
-
-  const displayName = cleanName(playerName)
 
   useEffect(() => {
     if (!roomCode || isHost || guestToken) return
@@ -91,18 +125,14 @@ export default function App() {
   }, [roomCode, isHost, guestToken])
 
   useEffect(() => {
-    if (roomCode && !isHost && guestToken) {
-      localStorage.setItem(`push-battle-guest-token:${roomCode}`, guestToken)
-    }
+    if (roomCode && !isHost && guestToken) localStorage.setItem(`push-battle-guest-token:${roomCode}`, guestToken)
   }, [roomCode, isHost, guestToken])
 
   // Remove private bearer tokens from the address bar after reading them.
   useEffect(() => {
     if (!roomCode) return
     const params = new URLSearchParams(window.location.search)
-    if (params.has('host') || params.has('guest')) {
-      window.history.replaceState({}, '', `${window.location.pathname}?room=${roomCode}`)
-    }
+    if (params.has('host') || params.has('guest')) window.history.replaceState({}, '', `${window.location.pathname}?room=${roomCode}`)
   }, [roomCode])
 
   // The invitation link is public to share with the opponent. Each participant
@@ -116,25 +146,153 @@ export default function App() {
         : ''
     : ''
 
-  const broadcast = useCallback(async (event: string, payload: Record<string, unknown>) => {
+  const broadcast = useCallback(async (event: string, payload: Record<string, unknown> = {}) => {
     const channel = channelRef.current
-    if (!channel) return
-    await channel.send({ type: 'broadcast', event, payload })
+    if (channel) await channel.send({ type: 'broadcast', event, payload })
   }, [])
 
-  const sendLocalState = useCallback(async (score = localScore, ready = localReady) => {
-    const state: PlayerState = {
-      playerId,
-      name: cleanName(playerName),
-      score,
-      ready,
-      target: matchTarget,
-      isHost,
+  const applySnapshot = useCallback((snapshot: MatchSnapshot, pendingCount = 0) => {
+    const nextTarget = Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(snapshot.target_count || DEFAULT_TARGET)))
+    const localServerScore = snapshot.your_seat === 1 ? snapshot.host_score : snapshot.guest_score
+    const opponentServerScore = snapshot.your_seat === 1 ? snapshot.guest_score : snapshot.host_score
+    const localReadyValue = snapshot.your_seat === 1 ? snapshot.host_ready : snapshot.guest_ready
+    const opponentReadyValue = snapshot.your_seat === 1 ? snapshot.guest_ready : snapshot.host_ready
+    const opponentName = snapshot.your_seat === 1 ? snapshot.guest_name : snapshot.host_name
+    const opponentConnected = snapshot.your_seat === 1 ? snapshot.guest_connected : snapshot.host_connected
+
+    matchIdRef.current = snapshot.match_id
+    localScoreRef.current = Math.min(nextTarget, localServerScore + pendingCount)
+    setMatchId(snapshot.match_id)
+    setMatchStatus(snapshot.status)
+    setMatchTarget(nextTarget)
+    matchTargetRef.current = nextTarget
+    setLocalScore(localScoreRef.current)
+    setRemoteScore(opponentServerScore)
+    setLocalReady(localReadyValue)
+    setRemoteReady(opponentConnected && opponentReadyValue)
+    setRemote(opponentConnected && opponentName ? {
+      playerId: `seat-${snapshot.your_seat === 1 ? 2 : 1}`,
+      name: opponentName,
+      score: opponentServerScore,
+      ready: opponentReadyValue,
+      target: nextTarget,
+      isHost: snapshot.your_seat === 2,
       updatedAt: Date.now(),
+    } : null)
+  }, [])
+
+  const syncMatch = useCallback(async (): Promise<MatchSnapshot | null> => {
+    if (!supabase || !roomCode) return null
+    const token = isHost ? hostToken : guestToken
+    const { data, error } = await supabase.rpc('get_or_create_push_battle_match_v1', {
+      p_room_code: roomCode,
+      p_player_id: playerId,
+      p_recovery_token: token,
+    })
+    const snapshot = !error ? asSnapshot(data) : null
+    if (!snapshot) {
+      if (error) setMessage(`Не удалось прочитать сохранённый матч: ${error.message}`)
+      return null
     }
-    localStateRef.current = state
-    await broadcast('player_state', state as unknown as Record<string, unknown>)
-  }, [broadcast, isHost, localReady, localScore, matchTarget, playerId, playerName])
+
+    try {
+      const events = await getRepEventsForRoom(roomCode)
+      const stale = events.filter((event) => event.playerId === playerId && event.matchId !== snapshot.match_id)
+      const pending = events.filter((event) => event.playerId === playerId && event.matchId === snapshot.match_id)
+      setStaleOutboxCount(stale.length)
+      applySnapshot(snapshot, pending.length)
+      if (stale.length) setMessage(`В локальной очереди осталось ${stale.length} отжиманий для предыдущего раунда. Их нельзя перенести автоматически.`)
+    } catch (error) {
+      applySnapshot(snapshot)
+      setMessage(error instanceof Error ? error.message : 'Не удалось прочитать локальную очередь повторений.')
+    }
+    return snapshot
+  }, [applySnapshot, guestToken, hostToken, isHost, playerId, roomCode])
+
+  useEffect(() => { syncMatchRef.current = syncMatch }, [syncMatch])
+
+  const flushOutbox = useCallback(() => {
+    if (flushInFlightRef.current) return flushInFlightRef.current
+    const run = async () => {
+      if (!supabase || !roomCode || !matchId || !roomAdmitted || connection !== 'connected') return
+      let acceptedAny = false
+      try {
+        const events = await getRepEventsForRoom(roomCode)
+        const stale = events.filter((event) => event.playerId === playerId && event.matchId !== matchId)
+        const current = events.filter((event) => event.playerId === playerId && event.matchId === matchId)
+        setStaleOutboxCount(stale.length)
+        for (const event of current) {
+          const { data, error } = await supabase.rpc('record_push_battle_rep_v1', {
+            p_room_code: roomCode,
+            p_player_id: playerId,
+            p_recovery_token: isHost ? hostToken : guestToken,
+            p_match_id: event.matchId,
+            p_event_id: event.eventId,
+            p_client_occurred_at: event.clientOccurredAt,
+          })
+          if (error) {
+            setMessage('Не удалось отправить часть счёта. Очередь сохранена на этом устройстве и будет отправлена при следующем подключении.')
+            return
+          }
+          const result = data as { accepted?: boolean; reason?: string } | null
+          await removeRepEvent(event.eventId)
+          if (result?.accepted) acceptedAny = true
+          else setMessage(`Одно отжимание не засчитано сервером (${result?.reason || 'проверь состояние матча'}).`)
+        }
+        const snapshot = await syncMatchRef.current()
+        if (acceptedAny && snapshot) await broadcast('match_updated', { matchId: snapshot.match_id, version: snapshot.version })
+      } catch (error) {
+        setMessage(error instanceof Error ? `Очередь повторений сохранена локально: ${error.message}` : 'Очередь повторений сохранена локально.')
+      }
+    }
+    const running = run().finally(() => {
+      if (flushInFlightRef.current === running) flushInFlightRef.current = null
+    })
+    flushInFlightRef.current = running
+    return running
+  }, [broadcast, connection, guestToken, hostToken, isHost, matchId, playerId, roomAdmitted, roomCode])
+
+  useEffect(() => { flushOutboxRef.current = flushOutbox }, [flushOutbox])
+
+  const recordLocalRep = useCallback(() => {
+    const queuedSession = {
+      roomCode,
+      matchId: matchIdRef.current,
+      status: matchStatus,
+      target: matchTargetRef.current,
+      eventId: crypto.randomUUID(),
+      clientOccurredAt: new Date().toISOString(),
+    }
+    const task = repAppendRef.current.then(async () => {
+      if (!queuedSession.roomCode || !queuedSession.matchId || queuedSession.status !== 'in_progress') return
+      const previousScore = localScoreRef.current
+      if (previousScore >= queuedSession.target) return
+      const event = {
+        eventId: queuedSession.eventId,
+        roomCode: queuedSession.roomCode,
+        matchId: queuedSession.matchId,
+        playerId,
+        clientOccurredAt: queuedSession.clientOccurredAt,
+      }
+      try {
+        await enqueueRepEvent(event)
+      } catch (error) {
+        setMessage(error instanceof Error ? `Не удалось сохранить повторение локально: ${error.message}` : 'Не удалось сохранить повторение локально.')
+        return
+      }
+      if (matchIdRef.current !== event.matchId || roomCode !== event.roomCode) {
+        setStaleOutboxCount((count) => count + 1)
+        setMessage('Раунд сменился до отправки повторения. Оно осталось в локальной очереди для ручной очистки.')
+        return
+      }
+      const nextScore = Math.min(queuedSession.target, previousScore + 1)
+      localScoreRef.current = nextScore
+      setLocalScore(nextScore)
+      void flushOutboxRef.current()
+    })
+    repAppendRef.current = task.catch(() => undefined)
+    return task
+  }, [matchStatus, playerId, roomCode])
 
   const enterRoom = (code: string, host: boolean, requestedTarget = DEFAULT_TARGET, recoveryToken?: string) => {
     const normalized = code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
@@ -145,12 +303,8 @@ export default function App() {
     }
     localStorage.setItem('push-battle-name', cleanName(playerName))
     const target = host ? Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(requestedTarget))) : DEFAULT_TARGET
-    const token = host
-      ? (recoveryToken || localStorage.getItem(`push-battle-host-token:${normalized}`) || makeRecoveryToken())
-      : ''
-    const nextGuestToken = host
-      ? ''
-      : (getGuestRecoveryToken(normalized) || makeRecoveryToken())
+    const token = host ? (recoveryToken || localStorage.getItem(`push-battle-host-token:${normalized}`) || makeRecoveryToken()) : ''
+    const nextGuestToken = host ? '' : (getGuestRecoveryToken(normalized) || makeRecoveryToken())
     if (host && token) localStorage.setItem(`push-battle-host-token:${normalized}`, token)
     if (!host && nextGuestToken) localStorage.setItem(`push-battle-guest-token:${normalized}`, nextGuestToken)
     setHostToken(token)
@@ -165,39 +319,32 @@ export default function App() {
       localStorage.removeItem(`push-battle-host:${normalized}`)
     }
     setRoomAdmitted(false)
+    matchIdRef.current = ''
+    localScoreRef.current = 0
+    setMatchId('')
+    setMatchStatus('waiting')
     matchTargetRef.current = target
     setMatchTarget(target)
     setRemote(null)
     setRemoteReady(false)
     setLocalReady(false)
-    setStarted(false)
     setLocalScore(0)
     setRemoteScore(0)
     setView('room')
-    // Keep only the public invite link in the address bar; private recovery
-    // tokens are stored locally and copied only through the recovery button.
     window.history.replaceState({}, '', `${window.location.pathname}?room=${normalized}`)
   }
 
-  // Entering a room code on the same browser should reclaim the role already
-  // associated with that room. Host credentials take priority; otherwise the
-  // existing guest flow reuses this browser's saved guest recovery token.
+  // A saved host or guest recovery token restores the same guest room on this browser.
   const enterRoomByCode = () => {
     const normalized = roomInput.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
     if (!normalized) return
-
     const savedHostToken = localStorage.getItem(`push-battle-host-token:${normalized}`) || ''
-    if (savedHostToken) {
-      enterRoom(normalized, true, DEFAULT_TARGET, savedHostToken)
-      return
-    }
-
-    enterRoom(normalized, false)
+    if (savedHostToken) enterRoom(normalized, true, DEFAULT_TARGET, savedHostToken)
+    else enterRoom(normalized, false)
   }
 
   useEffect(() => {
-    if (!roomCode) return
-    if (!isHost && !guestToken) return
+    if (!roomCode || (!isHost && !guestToken)) return
     if (!supabase) {
       setConnection('error')
       setMessage('Supabase не настроен. Добавь URL и Publishable Key в переменные окружения.')
@@ -208,14 +355,13 @@ export default function App() {
     let channel: BattleChannel | null = null
     let cancelled = false
     let reserved = false
+    const token = isHost ? hostToken : guestToken
 
     setConnection('connecting')
     setRoomAdmitted(false)
     setMessage('')
 
     const setupRoom = async () => {
-      // Both participants have a private recovery token. The host keeps the
-      // existing host claim RPC; the guest uses a new seat-2 recovery RPC.
       const { data, error } = isHost && hostToken
         ? await client.rpc('claim_push_battle_host_v4', {
             p_room_code: roomCode,
@@ -224,7 +370,7 @@ export default function App() {
             p_host_token: hostToken,
             p_target_count: matchTargetRef.current,
           })
-        : await client.rpc('claim_push_battle_guest_v5', {
+        : await client.rpc('claim_push_battle_guest_v6', {
             p_room_code: roomCode,
             p_player_id: playerId,
             p_player_name: cleanName(playerName),
@@ -233,18 +379,16 @@ export default function App() {
 
       if (cancelled) {
         const lateAdmission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean } | null
-        if (!error && lateAdmission?.allowed) {
-          await client.rpc('leave_push_battle_room', { p_room_code: roomCode, p_player_id: playerId })
-        }
+        if (!error && lateAdmission?.allowed) await client.rpc('leave_push_battle_room_v2', { p_room_code: roomCode, p_player_id: playerId, p_recovery_token: token })
         return
       }
       if (error) {
         setConnection('error')
-        setMessage(`Не удалось проверить место в комнате. Проверь, что SQL-настройка PUSH BATTLE выполнена в Supabase. Детали: ${error.message}`)
+        setMessage(`Не удалось войти в комнату. Проверь, что миграция PUSH BATTLE V5.2 выполнена в Supabase. Детали: ${error.message}`)
         return
       }
 
-      const admission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean; seat?: number; reason?: string; target_count?: number } | null
+      const admission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean } | null
       if (!admission?.allowed) {
         setRoomAdmitted(false)
         setConnection('error')
@@ -252,62 +396,45 @@ export default function App() {
         return
       }
       reserved = true
-      if (isHost && Number.isFinite(admission?.target_count)) {
-        const recoveredTarget = Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(admission.target_count || DEFAULT_TARGET)))
-        matchTargetRef.current = recoveredTarget
-        setMatchTarget(recoveredTarget)
+
+      const initialSnapshotResult = await client.rpc('get_or_create_push_battle_match_v1', {
+        p_room_code: roomCode,
+        p_player_id: playerId,
+        p_recovery_token: token,
+      })
+      const initialSnapshot = !initialSnapshotResult.error ? asSnapshot(initialSnapshotResult.data) : null
+      if (!initialSnapshot) {
+        setConnection('error')
+        setMessage(`Не удалось загрузить сохранённый матч. Проверь SQL-миграцию V5.2. ${initialSnapshotResult.error?.message || ''}`)
+        return
       }
+
+      try {
+        const events = await getRepEventsForRoom(roomCode)
+        const stale = events.filter((event) => event.playerId === playerId && event.matchId !== initialSnapshot.match_id)
+        const pending = events.filter((event) => event.playerId === playerId && event.matchId === initialSnapshot.match_id)
+        setStaleOutboxCount(stale.length)
+        applySnapshot(initialSnapshot, pending.length)
+        if (stale.length) setMessage(`Есть ${stale.length} повторений для прошлого раунда. Их можно удалить после проверки.`)
+      } catch (error) {
+        applySnapshot(initialSnapshot)
+        setMessage(error instanceof Error ? error.message : 'Не удалось открыть локальную очередь повторений.')
+      }
+
+      if (cancelled) return
       if (isHost && hostToken) localStorage.setItem(`push-battle-host-token:${roomCode}`, hostToken)
       setRoomAdmitted(true)
       setView('room')
-      channel = client.channel(`push-battle:${roomCode}`, {
-        config: { broadcast: { self: false }, private: false },
-      })
+      channel = client.channel(`push-battle:${roomCode}`, { config: { broadcast: { self: false }, private: false } })
       channelRef.current = channel
       channel
-        .on('broadcast', { event: 'player_state' }, ({ payload }) => {
-          const state = payload as PlayerState
-          if (!state || state.playerId === playerId) return
-          setRemote(state)
-          if (state.isHost && Number.isFinite(state.target)) {
-            setMatchTarget(Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(state.target || DEFAULT_TARGET))))
-          }
-          setRemoteScore(state.score || 0)
-          setRemoteReady(Boolean(state.ready))
-        })
-        .on('broadcast', { event: 'hello' }, () => {
-          const current = localStateRef.current
-          if (current && channel) void channel.send({ type: 'broadcast', event: 'player_state', payload: current })
-        })
-        .on('broadcast', { event: 'start' }, ({ payload }) => {
-          const data = payload as { target?: number }
-          if (Number.isFinite(data?.target)) {
-            setMatchTarget(Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(data.target || DEFAULT_TARGET))))
-          }
-          setStarted(true)
-        })
-        .on('broadcast', { event: 'reset' }, () => {
-          setStarted(false)
-          setLocalReady(false)
-          setRemoteReady(false)
-          setLocalScore(0)
-          setRemoteScore(0)
-        })
+        .on('broadcast', { event: 'match_updated' }, () => { void syncMatchRef.current() })
+        .on('broadcast', { event: 'hello' }, () => { void channel?.send({ type: 'broadcast', event: 'match_updated', payload: {} }) })
         .subscribe((status) => {
           if (status === 'SUBSCRIBED') {
             setConnection('connected')
-            const state: PlayerState = {
-              playerId,
-              name: cleanName(playerName),
-              score: 0,
-              ready: false,
-              target: matchTargetRef.current,
-              isHost,
-              updatedAt: Date.now(),
-            }
-            localStateRef.current = state
-            void channel?.send({ type: 'broadcast', event: 'hello', payload: { playerId } })
-            void channel?.send({ type: 'broadcast', event: 'player_state', payload: state })
+            void channel?.send({ type: 'broadcast', event: 'hello', payload: {} })
+            void channel?.send({ type: 'broadcast', event: 'match_updated', payload: { matchId: initialSnapshot.match_id } })
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
             setConnection('error')
           }
@@ -321,25 +448,23 @@ export default function App() {
         if (channelRef.current === channel) channelRef.current = null
         void client.removeChannel(channel)
       }
-      // Explicit leave releases the seat. If the browser closes unexpectedly,
-      // the heartbeat timeout in SQL makes the seat available again.
-      if (reserved) {
-        void client.rpc('leave_push_battle_room', { p_room_code: roomCode, p_player_id: playerId })
-      }
+      if (reserved) void client.rpc('leave_push_battle_room_v2', { p_room_code: roomCode, p_player_id: playerId, p_recovery_token: token })
     }
-  }, [roomCode, playerId, playerName, isHost, hostToken, guestToken])
+  }, [applySnapshot, roomCode, playerId, playerName, isHost, hostToken, guestToken])
 
   useEffect(() => {
     if (!roomCode || !roomAdmitted || !supabase) return
     const client = supabase
+    const token = isHost ? hostToken : guestToken
     let heartbeatInFlight = false
     const heartbeat = window.setInterval(async () => {
       if (heartbeatInFlight) return
       heartbeatInFlight = true
       try {
-        const { data, error } = await client.rpc('heartbeat_push_battle_room', {
+        const { data, error } = await client.rpc('heartbeat_push_battle_room_v2', {
           p_room_code: roomCode,
           p_player_id: playerId,
+          p_recovery_token: token,
         })
         if (!error && data === false) {
           setRoomAdmitted(false)
@@ -349,36 +474,70 @@ export default function App() {
           channelRef.current = null
           if (activeChannel) void client.removeChannel(activeChannel)
           setView('full')
+        } else if (!error) {
+          await syncMatchRef.current()
+          await flushOutboxRef.current()
         }
       } finally {
         heartbeatInFlight = false
       }
     }, 8000)
     return () => window.clearInterval(heartbeat)
-  }, [roomCode, roomAdmitted, playerId])
+  }, [roomCode, roomAdmitted, playerId, isHost, hostToken, guestToken])
 
   useEffect(() => {
-    if (roomCode && roomAdmitted && connection === 'connected') void sendLocalState()
-  }, [localReady, localScore, matchTarget, roomCode, roomAdmitted, connection, sendLocalState])
+    if (roomAdmitted && connection === 'connected' && matchId) void flushOutbox()
+  }, [roomAdmitted, connection, matchId, flushOutbox])
 
-  const toggleReady = () => {
-    const next = !localReady
-    setLocalReady(next)
-    void sendLocalState(localScore, next)
-  }
-
-  const startBattle = async () => {
-    if (!remote || !localReady || !remoteReady) return
-    setStarted(true)
-    await broadcast('start', { startedAt: Date.now(), target: matchTarget })
-  }
-
-  const addDemoRep = () => {
-    setLocalScore((score) => {
-      const next = Math.min(matchTarget, score + 1)
-      void sendLocalState(next, localReady)
-      return next
+  const toggleReady = async () => {
+    if (!supabase || !roomAdmitted || !matchId) return
+    const { error } = await supabase.rpc('set_push_battle_ready_v1', {
+      p_room_code: roomCode,
+      p_player_id: playerId,
+      p_recovery_token: isHost ? hostToken : guestToken,
+      p_match_id: matchId,
+      p_ready: !localReady,
     })
+    if (error) { setMessage(`Не удалось сохранить готовность: ${error.message}`); return }
+    await syncMatchRef.current()
+    await broadcast('match_updated', { matchId })
+  }
+
+  const runMatchAction = async (action: 'start' | 'pause' | 'resume') => {
+    if (!supabase || !roomAdmitted || !matchId) return
+    const { error } = await supabase.rpc('set_push_battle_match_action_v1', {
+      p_room_code: roomCode,
+      p_player_id: playerId,
+      p_recovery_token: isHost ? hostToken : guestToken,
+      p_match_id: matchId,
+      p_action: action,
+    })
+    if (error) { setMessage(`Не удалось изменить матч: ${error.message}`); return }
+    await syncMatchRef.current()
+    await broadcast('match_updated', { matchId, action })
+  }
+
+  const createNewMatch = async () => {
+    if (!supabase || !isHost || !roomAdmitted || !matchId) return
+    const { error } = await supabase.rpc('create_new_push_battle_match_v1', {
+      p_room_code: roomCode,
+      p_player_id: playerId,
+      p_recovery_token: hostToken,
+      p_match_id: matchId,
+    })
+    if (error) { setMessage(`Новый раунд не создан: ${error.message}`); return }
+    await syncMatchRef.current()
+    await broadcast('match_updated', { action: 'new_match' })
+  }
+
+  const clearStaleOutbox = async () => {
+    try {
+      await clearRepEventsForRoom(roomCode, matchId)
+      setStaleOutboxCount(0)
+      setMessage('Устаревшая локальная очередь очищена.')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Не удалось очистить локальную очередь.')
+    }
   }
 
   const leaveRoom = () => {
@@ -387,7 +546,9 @@ export default function App() {
     setRoomAdmitted(false)
     setRemote(null)
     setConnection('idle')
-    setStarted(false)
+    setMatchStatus('waiting')
+    setMatchId('')
+    matchIdRef.current = ''
     setLocalReady(false)
     window.history.replaceState({}, '', window.location.pathname)
   }
@@ -469,6 +630,8 @@ export default function App() {
         localReady={localReady}
         remoteReady={remoteReady}
         started={started}
+        isLive={isLive}
+        matchStatus={matchStatus}
         localScore={localScore}
         remoteScore={remoteScore}
         target={matchTarget}
@@ -480,10 +643,14 @@ export default function App() {
         onCopyRecovery={copyRecoveryLink}
         onBack={leaveRoom}
         onReady={toggleReady}
-        onStart={startBattle}
-        onDemoRep={addDemoRep}
-        onScore={(score) => { setLocalScore(score); void sendLocalState(score, localReady) }}
-        onReset={async () => { setStarted(false); setLocalReady(false); setRemoteReady(false); setLocalScore(0); setRemoteScore(0); await broadcast('reset', {}) }}
+        onStart={() => { void runMatchAction('start') }}
+        onPause={() => { void runMatchAction('pause') }}
+        onResume={() => { void runMatchAction('resume') }}
+        onDemoRep={() => { void recordLocalRep() }}
+        onScore={(score) => { if (score > localScoreRef.current) void recordLocalRep() }}
+        onReset={() => { void createNewMatch() }}
+        staleOutboxCount={staleOutboxCount}
+        onClearStaleOutbox={() => { void clearStaleOutbox() }}
       />
     )
   }
@@ -544,6 +711,8 @@ type BattleRoomProps = {
   localReady: boolean
   remoteReady: boolean
   started: boolean
+  isLive: boolean
+  matchStatus: MatchStatus
   localScore: number
   remoteScore: number
   target: number
@@ -556,9 +725,13 @@ type BattleRoomProps = {
   onBack: () => void
   onReady: () => void
   onStart: () => void
+  onPause: () => void
+  onResume: () => void
   onDemoRep: () => void
   onScore: (score: number) => void
   onReset: () => void
+  staleOutboxCount: number
+  onClearStaleOutbox: () => void
 }
 
 function formatDuration(milliseconds: number): string {
@@ -570,9 +743,9 @@ function formatDuration(milliseconds: number): string {
 
 function BattleRoom(props: BattleRoomProps) {
   const {
-    roomCode, recoveryUrl, isHost, name, remote, localReady, remoteReady, started,
+    roomCode, recoveryUrl, isHost, name, remote, localReady, remoteReady, started, isLive, matchStatus,
     localScore, remoteScore, target, connection, copied, recoveryCopied, onCopy, onCopyRecovery, onBack, onReady,
-    onStart, onDemoRep, onScore, onReset,
+    onStart, onPause, onResume, onDemoRep, onScore, onReset, staleOutboxCount, onClearStaleOutbox,
   } = props
   const [cameraActive, setCameraActive] = useState(false)
   const [cameraBusy, setCameraBusy] = useState(false)
@@ -603,8 +776,11 @@ function BattleRoom(props: BattleRoomProps) {
   })
 
   useEffect(() => { scoreRef.current = localScore }, [localScore])
+  useEffect(() => { startedRef.current = isLive }, [isLive])
   useEffect(() => {
-    startedRef.current = started
+    if (isLive) counterRef.current.reset(scoreRef.current)
+  }, [isLive])
+  useEffect(() => {
     // Reset the local detector at the beginning of a new round so movements
     // during camera setup/readiness are not counted.
     counterRef.current.reset(localScore)
@@ -692,6 +868,13 @@ function BattleRoom(props: BattleRoomProps) {
           // excluded from the accumulated exercise time.
           const now = performance.now()
           const motion = motionTimerRef.current
+          if (!startedRef.current && motion.segmentStartedAt !== null) {
+            motion.accumulatedMs += Math.max(0, motion.lastMotionAt - motion.segmentStartedAt)
+            motion.segmentStartedAt = null
+            motion.lastMotionAt = 0
+            setActiveDurationMs(motion.accumulatedMs)
+            setTimerActive(false)
+          }
           if (startedRef.current && update.visible && update.angle !== null) {
             if (motion.lastAngle === null) {
               motion.lastAngle = update.angle
@@ -831,18 +1014,25 @@ function BattleRoom(props: BattleRoomProps) {
         </section>
       ) : (
         <section className="battle-actions">
-          {(localWon || remoteWon) ? (
+          {matchStatus === 'completed' || localWon || remoteWon ? (
             <div className="winner-banner"><Trophy size={25}/><strong>{localWon && remoteWon ? 'ОБА ДОСТИГЛИ ЦЕЛИ!' : localWon ? 'ТЫ ПОБЕДИЛ!' : `${remote?.name || 'СОПЕРНИК'} ПОБЕДИЛ!`}</strong><span>Результат: {localScore} — {remoteScore}</span></div>
+          ) : matchStatus === 'paused' ? (
+            <div className="paused-banner"><Pause size={16}/> МАТЧ НА ПАУЗЕ</div>
           ) : (
             <div className="live-banner"><span className="live-dot"/> МАТЧ ИДЁТ <span className="live-total">{total} / {target * 2} всего</span></div>
           )}
           <div className="action-row">
-            <button className="secondary-button" onClick={onDemoRep} title="Тестовый счётчик без камеры">+1 тест</button>
-            <button className="secondary-button" onClick={onReset}><RefreshCw size={16}/> Новый раунд</button>
+            {isLive && <button className="secondary-button" onClick={onDemoRep} title="Тестовый счётчик без камеры">+1 тест</button>}
+            {isLive && <button className="secondary-button" onClick={onPause}><Pause size={16}/> Пауза</button>}
+            {matchStatus === 'paused' && isHost && <button className="primary-button" onClick={onResume} disabled={!remote || connection !== 'connected'}><Play size={16} fill="currentColor"/> Продолжить</button>}
+            {matchStatus === 'paused' && !isHost && <span className="muted-small centered">Создатель комнаты может продолжить матч.</span>}
+            {matchStatus === 'completed' && isHost && <button className="secondary-button" onClick={onReset} disabled={connection !== 'connected'}><RefreshCw size={16}/> Новый раунд</button>}
+            {matchStatus === 'completed' && !isHost && <span className="muted-small centered">Ждём, пока создатель начнёт новый раунд.</span>}
           </div>
-          <p className="muted-small centered">Кнопка +1 — только для проверки связи, не для официального результата.</p>
+          {isLive && <p className="muted-small centered">Кнопка +1 — только для проверки связи, не для официального результата.</p>}
         </section>
       )}
+      {staleOutboxCount > 0 && <div className="inline-message">Для этого лобби есть {staleOutboxCount} отжиманий из прошлого раунда. <button className="text-button inline-clear-button" onClick={onClearStaleOutbox}>Удалить очередь</button></div>}
       {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Realtime ещё не подключён. Добавь URL и publishable key Supabase в файл .env, затем перезапусти проект.</span></div>}
       {connection === 'error' && <div className="error-box">Не удалось подключиться к комнате. Проверь настройки Supabase и интернет-соединение.</div>}
       <section className="privacy-note"><ShieldCheck size={17}/><span>Подсчёт выполняется на твоём устройстве. Видео пока не передаётся сопернику.</span></section>
