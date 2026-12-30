@@ -2,7 +2,7 @@
 
 **Дата:** 30 декабря 2026 года
 **Этап:** гостевое сохранение матча и восстановление счёта
-**Статус:** клиент реализован локально, SQL-миграция применена и проверена в Supabase, `npm run build` прошёл. GitHub push и end-to-end проверки ещё не выполнены.
+**Статус:** клиент запушен в `main` коммитом `5c57c69`; SQL-миграция применена и проверена в Supabase, `npm run build` прошёл. Vercel deployment и end-to-end проверки ещё не подтверждены.
 
 ## Реализовано
 
@@ -25,8 +25,8 @@
 - Read-only сверка подтвердила room/player колонки, primary keys и legacy RPC до миграции.
 - Supabase Security Advisor сообщает об anon-доступе к `SECURITY DEFINER` RPC. Это ожидаемо для гостевого API без Supabase Auth; новые V5.2 RPC проверяют recovery token. Advisor также показывает старый `join_push_battle_room` и V5.1 trigger helper с legacy grants; hardening отложен до перехода клиентских копий.
 - Два браузера/устройства, закрытие страницы, offline outbox, guest token transfer, pause/resume и reset не проверялись end-to-end.
-- GitHub и Vercel не изменялись.
+- GitHub push выполнен; Vercel deployment не проверялся.
 
 ## Следующие шаги
 
-Запушить клиент в GitHub `main`, проверить Vercel deployment и выполнить сценарии на двух браузерах. После rollout закрыть старые token-less RPC отдельной hardening-миграцией.
+Проверить Vercel deployment и выполнить сценарии на двух браузерах. После rollout закрыть старые token-less RPC отдельной hardening-миграцией.
