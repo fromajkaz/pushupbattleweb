@@ -934,13 +934,6 @@ export default function App() {
           <strong>Цель — {challengeTarget} отжиманий</strong>
           <p>Создай комнату и отправь её ссылку автору вызова.</p>
         </div>}
-        {lastRoomCode && challengeTarget === null && <div className="last-room-card">
-          <div className="last-room-info">
-            <span className="last-room-label">ПОСЛЕДНЕЕ ЛОББИ</span>
-            <strong>{lastRoomCode}</strong>
-          </div>
-          <button className="secondary-button" onClick={returnToLastRoom} disabled={!playerName.trim()}>Вернуться</button>
-        </div>}
         <div className="card-heading"><Users size={18}/><span>{challengeTarget !== null ? 'Ответить на вызов' : 'Играть'}</span></div>
         <label className="field-label" htmlFor="player-name">ТВОЁ ИМЯ</label>
         <input id="player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
@@ -970,6 +963,13 @@ export default function App() {
           <input id="room-code" className="text-input code-input" value={roomInput} onChange={(e) => setRoomInput(e.target.value.toUpperCase().slice(0, 8))} placeholder="ABC123" maxLength={8}/>
           <button className="secondary-button" onClick={enterRoomByCode} disabled={!playerName.trim() || roomInput.trim().length < 4}>Войти</button>
         </div>
+        {lastRoomCode && challengeTarget === null && <div className="last-room-card friend-last-room-card">
+          <div className="last-room-info">
+            <span className="last-room-label">ПОСЛЕДНЕЕ ЛОББИ</span>
+            <strong>{lastRoomCode}</strong>
+          </div>
+          <button className="secondary-button" onClick={returnToLastRoom} disabled={!playerName.trim()}>Вернуться</button>
+        </div>}
         {message && <p className="inline-message">{message}</p>}
       </section>
       <div className="feature-row">
