@@ -9,9 +9,15 @@ import { createPoseLandmarker, PushupRepCounter } from './lib/poseCounter'
 import { isSupabaseConfigured, supabase, type BattleChannel, type PlayerState } from './lib/supabase'
 import { clearRepEventsForRoom, enqueueRepEvent, getRepEventsForRoom, removeRepEvent } from './lib/repOutbox'
 
-type View = 'home' | 'join' | 'room' | 'full'
+type View = 'home' | 'join' | 'room' | 'full' | 'matchmaking'
 type RemotePlayer = PlayerState | null
 type MatchStatus = 'waiting' | 'ready' | 'in_progress' | 'paused' | 'completed'
+type MatchmakingResult = {
+  state: 'searching' | 'matched' | 'cancelled' | 'already_in_room'
+  room_code: string | null
+  seat: number | null
+  target_count: number
+}
 type MatchSnapshot = {
   room_code: string
   match_id: string
@@ -34,6 +40,12 @@ const asSnapshot = (value: unknown): MatchSnapshot | null => {
   const row = Array.isArray(value) ? value[0] : value
   if (!row || typeof row !== 'object' || !('match_id' in row)) return null
   return row as MatchSnapshot
+}
+
+const asMatchmakingResult = (value: unknown): MatchmakingResult | null => {
+  const row = Array.isArray(value) ? value[0] : value
+  if (!row || typeof row !== 'object' || !('state' in row)) return null
+  return row as MatchmakingResult
 }
 
 const DEFAULT_TARGET = 500
@@ -107,10 +119,17 @@ export default function App() {
   const initialHostToken = useMemo(() => getHostRecoveryToken(initialInviteCode), [initialInviteCode])
   const initialGuestToken = useMemo(() => getGuestRecoveryToken(initialInviteCode), [initialInviteCode])
   const savedName = localStorage.getItem('push-battle-name') || ''
-  const [view, setView] = useState<View>(() => initialInviteCode ? (savedName.trim() ? 'room' : 'join') : 'home')
+  const initialMatchmakingToken = localStorage.getItem('push-battle-matchmaking-token') || ''
+  const [view, setView] = useState<View>(() => initialInviteCode
+    ? (savedName.trim() ? 'room' : 'join')
+    : initialMatchmakingToken && savedName.trim() ? 'matchmaking' : 'home')
   const [playerName, setPlayerName] = useState(savedName)
   const [roomInput, setRoomInput] = useState(initialInviteCode)
   const [lastRoomCode, setLastRoomCode] = useState(getLastStoredRoomCode)
+  const [matchmakingToken, setMatchmakingToken] = useState(initialMatchmakingToken)
+  const [matchmakingError, setMatchmakingError] = useState('')
+  const [matchmakingRetry, setMatchmakingRetry] = useState(0)
+  const [matchmakingCancelling, setMatchmakingCancelling] = useState(false)
   const [challengeTarget, setChallengeTarget] = useState<number | null>(initialChallengeTarget)
   const [targetInput, setTargetInput] = useState(String(initialChallengeTarget ?? DEFAULT_TARGET))
   const [matchTarget, setMatchTarget] = useState(DEFAULT_TARGET)
@@ -133,6 +152,9 @@ export default function App() {
   const [copied, setCopied] = useState(false)
   const [recoveryCopied, setRecoveryCopied] = useState(false)
   const channelRef = useRef<BattleChannel | null>(null)
+  const matchmakingCancelRequestedRef = useRef(false)
+  const matchmakingPollRef = useRef<Promise<void> | null>(null)
+  const matchmakingTimeoutRef = useRef<number | null>(null)
   const matchTargetRef = useRef(matchTarget)
   const matchIdRef = useRef('')
   const localScoreRef = useRef(0)
@@ -343,7 +365,7 @@ export default function App() {
     localStorage.setItem('push-battle-name', cleanName(playerName))
     const target = host ? Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(requestedTarget))) : DEFAULT_TARGET
     const token = host ? (recoveryToken || localStorage.getItem(`push-battle-host-token:${normalized}`) || makeRecoveryToken()) : ''
-    const nextGuestToken = host ? '' : (getGuestRecoveryToken(normalized) || makeRecoveryToken())
+    const nextGuestToken = host ? '' : (recoveryToken || getGuestRecoveryToken(normalized) || makeRecoveryToken())
     if (host && token) localStorage.setItem(`push-battle-host-token:${normalized}`, token)
     if (!host && nextGuestToken) localStorage.setItem(`push-battle-guest-token:${normalized}`, nextGuestToken)
     setHostToken(token)
@@ -396,6 +418,146 @@ export default function App() {
       setMessage('На этом устройстве не найден ключ доступа к этому лобби. Попроси личную ссылку восстановления.')
     }
   }
+
+  const startRandomMatchmaking = () => {
+    if (!playerName.trim()) {
+      setMessage('Сначала введи своё имя.')
+      return
+    }
+    if (!supabase) {
+      setMessage('Поиск соперника пока недоступен: Supabase не настроен.')
+      return
+    }
+
+    const token = localStorage.getItem('push-battle-matchmaking-token') || makeRecoveryToken()
+    matchmakingCancelRequestedRef.current = false
+    localStorage.setItem('push-battle-matchmaking-token', token)
+    localStorage.setItem('push-battle-name', cleanName(playerName))
+    setMatchmakingToken(token)
+    setMatchmakingError('')
+    setMessage('')
+    setView('matchmaking')
+  }
+
+  const cancelRandomMatchmaking = async () => {
+    matchmakingCancelRequestedRef.current = true
+    if (matchmakingTimeoutRef.current !== null) {
+      window.clearTimeout(matchmakingTimeoutRef.current)
+      matchmakingTimeoutRef.current = null
+    }
+    try {
+      await matchmakingPollRef.current
+    } catch {
+      // The cancellation RPC below still removes the queue entry after a poll failure.
+    }
+
+    if (!supabase || !matchmakingToken) {
+      localStorage.removeItem('push-battle-matchmaking-token')
+      setMatchmakingToken('')
+      setView('home')
+      return
+    }
+
+    setMatchmakingCancelling(true)
+    try {
+      const { data, error } = await supabase.rpc('cancel_push_battle_search_v1', {
+        p_player_id: playerId,
+        p_recovery_token: matchmakingToken,
+      })
+      if (error) {
+        matchmakingCancelRequestedRef.current = false
+        setMatchmakingError(`Не удалось отменить поиск. ${error.message}`)
+        return
+      }
+
+      const result = asMatchmakingResult(data)
+      if (result?.state === 'matched' && result.room_code && result.seat) {
+        enterRoom(result.room_code, result.seat === 1, result.target_count, matchmakingToken)
+        return
+      }
+
+      localStorage.removeItem('push-battle-matchmaking-token')
+      setMatchmakingToken('')
+      setMatchmakingError('')
+      setView('home')
+      window.history.replaceState({}, '', window.location.pathname)
+    } finally {
+      setMatchmakingCancelling(false)
+    }
+  }
+
+  useEffect(() => {
+    if (view !== 'matchmaking' || !matchmakingToken || !supabase) return
+
+    let cancelled = false
+    let timeoutId: number | undefined
+    const client = supabase
+
+    const pollForOpponent = async () => {
+      const { data, error } = await client.rpc('find_push_battle_opponent_v1', {
+        p_player_id: playerId,
+        p_player_name: cleanName(playerName),
+        p_recovery_token: matchmakingToken,
+      })
+      if (cancelled) return
+      if (error) {
+        if (!matchmakingCancelRequestedRef.current) setMatchmakingError(`Поиск прервался. ${error.message}`)
+        return
+      }
+      if (matchmakingCancelRequestedRef.current) return
+
+      const result = asMatchmakingResult(data)
+      if (!result) {
+        setMatchmakingError('Не удалось получить состояние поиска. Попробуй ещё раз.')
+        return
+      }
+      if (result.state === 'already_in_room') {
+        localStorage.removeItem('push-battle-matchmaking-token')
+        setMatchmakingToken('')
+        setMessage('Сначала выйди из текущего лобби, потом ищи случайного соперника.')
+        setView('home')
+        return
+      }
+      if (result.state === 'matched' && result.room_code && result.seat) {
+        setMatchmakingError('')
+        enterRoom(result.room_code, result.seat === 1, result.target_count, matchmakingToken)
+        return
+      }
+
+      timeoutId = window.setTimeout(() => {
+        matchmakingTimeoutRef.current = null
+        const request = pollForOpponent()
+        matchmakingPollRef.current = request
+        const clearRequest = () => {
+          if (matchmakingPollRef.current === request) matchmakingPollRef.current = null
+        }
+        void request.then(clearRequest, (error) => {
+          if (!cancelled && !matchmakingCancelRequestedRef.current) {
+            setMatchmakingError(error instanceof Error ? `Поиск прервался. ${error.message}` : 'Поиск прервался из-за ошибки сети.')
+          }
+          clearRequest()
+        })
+      }, 2000)
+      matchmakingTimeoutRef.current = timeoutId
+    }
+
+    const firstRequest = pollForOpponent()
+    matchmakingPollRef.current = firstRequest
+    const clearFirstRequest = () => {
+      if (matchmakingPollRef.current === firstRequest) matchmakingPollRef.current = null
+    }
+    void firstRequest.then(clearFirstRequest, (error) => {
+      if (!cancelled && !matchmakingCancelRequestedRef.current) {
+        setMatchmakingError(error instanceof Error ? `Поиск прервался. ${error.message}` : 'Поиск прервался из-за ошибки сети.')
+      }
+      clearFirstRequest()
+    })
+    return () => {
+      cancelled = true
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
+      if (matchmakingTimeoutRef.current === timeoutId) matchmakingTimeoutRef.current = null
+    }
+  }, [view, matchmakingToken, playerId, playerName, matchmakingRetry])
 
   useEffect(() => {
     if (!roomCode || (!isHost && !guestToken)) return
@@ -450,6 +612,24 @@ export default function App() {
         return
       }
       reserved = true
+
+      if (localStorage.getItem('push-battle-matchmaking-token') === token) {
+        void client.rpc('finish_push_battle_matchmaking_v1', {
+          p_player_id: playerId,
+          p_room_code: roomCode,
+          p_recovery_token: token,
+        }).then(() => {
+          if (localStorage.getItem('push-battle-matchmaking-token') === token) {
+            localStorage.removeItem('push-battle-matchmaking-token')
+            setMatchmakingToken((current) => current === token ? '' : current)
+          }
+        }, () => {
+          if (localStorage.getItem('push-battle-matchmaking-token') === token) {
+            localStorage.removeItem('push-battle-matchmaking-token')
+            setMatchmakingToken((current) => current === token ? '' : current)
+          }
+        })
+      }
 
       const initialSnapshotResult = await client.rpc('get_or_create_push_battle_match_v1', {
         p_room_code: roomCode,
@@ -629,6 +809,31 @@ export default function App() {
     }
   }
 
+  if (view === 'matchmaking') {
+    return (
+      <main className="page-shell home-shell">
+        <header className="brand-row">
+          <div className="brand-mark"><Dumbbell size={20} /></div>
+          <span>PUSH<span className="brand-light">BATTLE</span></span>
+          <span className="beta-pill">MATCH</span>
+        </header>
+        <section className="matchmaking-card">
+          <div className="matchmaking-loader"><LoaderCircle className="spin" size={28}/></div>
+          <div className="eyebrow"><span className="live-dot"/> СЛУЧАЙНЫЙ СОПЕРНИК · ДО 25</div>
+          <h1>Ищем<br/><span>соперника.</span></h1>
+          <p className="hero-copy">{displayName}, ищем первого свободного игрока. Как только найдём — откроем лобби автоматически.</p>
+          <div className="matchmaking-target"><span>ЦЕЛЬ ДЛЯ КАЖДОГО</span><strong>25</strong></div>
+          {(matchmakingError || !supabase) && <p className="inline-message">{matchmakingError || 'Поиск недоступен: Supabase не настроен.'}</p>}
+          {matchmakingError && <button className="secondary-button full-width" onClick={() => { setMatchmakingError(''); setMatchmakingRetry((value) => value + 1) }}>Повторить поиск</button>}
+          <button className="secondary-button full-width matchmaking-cancel" onClick={() => { void cancelRandomMatchmaking() }} disabled={matchmakingCancelling}>
+            {matchmakingCancelling ? 'Отменяем…' : 'Отменить поиск'}
+          </button>
+        </section>
+        <footer className="footer-note">Можно отменить поиск в любой момент.</footer>
+      </main>
+    )
+  }
+
   if (view === 'join') {
     return (
       <main className="page-shell home-shell">
@@ -736,9 +941,18 @@ export default function App() {
           </div>
           <button className="secondary-button" onClick={returnToLastRoom} disabled={!playerName.trim()}>Вернуться</button>
         </div>}
-        <div className="card-heading"><Users size={18}/><span>{challengeTarget !== null ? 'Ответить на вызов' : 'Создать соревнование'}</span></div>
+        <div className="card-heading"><Users size={18}/><span>{challengeTarget !== null ? 'Ответить на вызов' : 'Играть'}</span></div>
         <label className="field-label" htmlFor="player-name">ТВОЁ ИМЯ</label>
         <input id="player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
+        {challengeTarget === null && <div className="random-match-card">
+          <div className="random-match-heading"><span className="live-dot"/><span>СЛУЧАЙНЫЙ СОПЕРНИК</span></div>
+          <strong>Короткий матч до 25</strong>
+          <p>Найдём свободного игрока автоматически.</p>
+          <button className="primary-button" onClick={startRandomMatchmaking} disabled={!playerName.trim()}>
+            Найти соперника <span>→</span>
+          </button>
+        </div>}
+        {challengeTarget === null && <div className="or-divider"><span/>ИЛИ СОЗДАЙ С ЛИЧНЫМ КОДОМ<span/></div>}
         <label className="field-label" htmlFor="target-count">ЦЕЛЬ ДЛЯ КАЖДОГО ИГРОКА</label>
         <div className="target-presets">
           {[25, 50, 100, 200, 500].map((value) => (
@@ -750,7 +964,7 @@ export default function App() {
         <button className="primary-button" onClick={() => enterRoom(makeRoomCode(), true, Number(targetInput) || DEFAULT_TARGET)} disabled={!playerName.trim() || !Number.isFinite(Number(targetInput)) || Number(targetInput) < MIN_TARGET || Number(targetInput) > MAX_TARGET}>
           {challengeTarget !== null ? 'Ответить на вызов' : 'Создать комнату'} <span>→</span>
         </button>
-        <div className="or-divider"><span/>ИЛИ<span/></div>
+        <div className="or-divider"><span/>ИЛИ ВОЙДИ ПО КОДУ<span/></div>
         <label className="field-label" htmlFor="room-code">КОД ДРУГА</label>
         <div className="join-row">
           <input id="room-code" className="text-input code-input" value={roomInput} onChange={(e) => setRoomInput(e.target.value.toUpperCase().slice(0, 8))} placeholder="ABC123" maxLength={8}/>
