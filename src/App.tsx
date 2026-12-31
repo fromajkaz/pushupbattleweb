@@ -56,6 +56,14 @@ const makeId = () => {
 
 const getInviteCode = () => new URLSearchParams(window.location.search).get('room')?.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || ''
 
+const getChallengeTarget = () => {
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('challenge') !== '1' || params.has('room')) return null
+  const target = Number(params.get('target') || DEFAULT_TARGET)
+  if (!Number.isFinite(target)) return DEFAULT_TARGET
+  return Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(target)))
+}
+
 const getHostRecoveryToken = (roomCode: string) => {
   if (!roomCode) return ''
   const fromUrl = new URLSearchParams(window.location.search).get('host') || ''
@@ -95,6 +103,7 @@ const cleanName = (name: string) => name.trim().slice(0, 18) || 'Игрок'
 export default function App() {
   const playerId = useMemo(makeId, [])
   const initialInviteCode = useMemo(getInviteCode, [])
+  const initialChallengeTarget = useMemo(getChallengeTarget, [])
   const initialHostToken = useMemo(() => getHostRecoveryToken(initialInviteCode), [initialInviteCode])
   const initialGuestToken = useMemo(() => getGuestRecoveryToken(initialInviteCode), [initialInviteCode])
   const savedName = localStorage.getItem('push-battle-name') || ''
@@ -102,7 +111,8 @@ export default function App() {
   const [playerName, setPlayerName] = useState(savedName)
   const [roomInput, setRoomInput] = useState(initialInviteCode)
   const [lastRoomCode, setLastRoomCode] = useState(getLastStoredRoomCode)
-  const [targetInput, setTargetInput] = useState(String(DEFAULT_TARGET))
+  const [challengeTarget, setChallengeTarget] = useState<number | null>(initialChallengeTarget)
+  const [targetInput, setTargetInput] = useState(String(initialChallengeTarget ?? DEFAULT_TARGET))
   const [matchTarget, setMatchTarget] = useState(DEFAULT_TARGET)
   const [roomCode, setRoomCode] = useState(initialInviteCode && savedName.trim() ? initialInviteCode : '')
   const [hostToken, setHostToken] = useState(initialHostToken)
@@ -360,6 +370,7 @@ export default function App() {
     setLocalReady(false)
     setLocalScore(0)
     setRemoteScore(0)
+    setChallengeTarget(null)
     setView('room')
     window.history.replaceState({}, '', `${window.location.pathname}?room=${normalized}`)
   }
@@ -713,14 +724,19 @@ export default function App() {
         <p className="hero-copy">Брось вызов другу. Камера считает повторения, а счёт обновляется у вас обоих в реальном времени.</p>
       </section>
       <section className="setup-card">
-        {lastRoomCode && <div className="last-room-card">
+        {challengeTarget !== null && <div className="challenge-response-card">
+          <div className="eyebrow"><Trophy size={15}/> ТЕБЯ ВЫЗВАЛИ НА ДУЭЛЬ</div>
+          <strong>Цель — {challengeTarget} отжиманий</strong>
+          <p>Создай комнату и отправь её ссылку автору вызова.</p>
+        </div>}
+        {lastRoomCode && challengeTarget === null && <div className="last-room-card">
           <div className="last-room-info">
             <span className="last-room-label">ПОСЛЕДНЕЕ ЛОББИ</span>
             <strong>{lastRoomCode}</strong>
           </div>
           <button className="secondary-button" onClick={returnToLastRoom} disabled={!playerName.trim()}>Вернуться</button>
         </div>}
-        <div className="card-heading"><Users size={18}/><span>Создать соревнование</span></div>
+        <div className="card-heading"><Users size={18}/><span>{challengeTarget !== null ? 'Ответить на вызов' : 'Создать соревнование'}</span></div>
         <label className="field-label" htmlFor="player-name">ТВОЁ ИМЯ</label>
         <input id="player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
         <label className="field-label" htmlFor="target-count">ЦЕЛЬ ДЛЯ КАЖДОГО ИГРОКА</label>
@@ -732,7 +748,7 @@ export default function App() {
         <input id="target-count" className="text-input target-input" type="number" inputMode="numeric" min={MIN_TARGET} max={MAX_TARGET} value={targetInput} onChange={(e) => setTargetInput(e.target.value)} placeholder="Своё количество"/>
         <p className="muted-small">От {MIN_TARGET} до {MAX_TARGET} отжиманий. Другу автоматически передастся та же цель.</p>
         <button className="primary-button" onClick={() => enterRoom(makeRoomCode(), true, Number(targetInput) || DEFAULT_TARGET)} disabled={!playerName.trim() || !Number.isFinite(Number(targetInput)) || Number(targetInput) < MIN_TARGET || Number(targetInput) > MAX_TARGET}>
-          Создать комнату <span>→</span>
+          {challengeTarget !== null ? 'Ответить на вызов' : 'Создать комнату'} <span>→</span>
         </button>
         <div className="or-divider"><span/>ИЛИ<span/></div>
         <label className="field-label" htmlFor="room-code">КОД ДРУГА</label>
@@ -1118,8 +1134,8 @@ function BattleRoom(props: BattleRoomProps) {
       : remoteWon
         ? `Победа: ${opponentName}`
         : 'Матч завершён'
-  const appUrl = `${window.location.origin}${window.location.pathname}`
-  const resultCaption = `${name} ${localScore} — ${remoteScore} ${opponentName}. Сможешь побить результат? ${appUrl}`
+  const challengeUrl = `${window.location.origin}${window.location.pathname}?challenge=1&target=${target}`
+  const resultCaption = `${name} ${localScore} — ${remoteScore} ${opponentName}. Сможешь побить результат? Ответь на вызов: ${challengeUrl}`
 
   useEffect(() => {
     if (matchStatus !== 'completed') setResultActionMessage('')
@@ -1152,7 +1168,12 @@ function BattleRoom(props: BattleRoomProps) {
     try {
       const file = await getResultCardFile()
       downloadResultFile(file)
-      setResultActionMessage('Карточка сохранена. Можно добавить её к посту в TikTok.')
+      try {
+        await navigator.clipboard.writeText(resultCaption)
+        setResultActionMessage('Карточка скачана, подпись и ссылка вызова скопированы.')
+      } catch {
+        setResultActionMessage(`Карточка скачана. Ссылка вызова: ${challengeUrl}`)
+      }
     } catch (error) {
       setResultActionMessage(error instanceof Error ? error.message : 'Не удалось сохранить карточку.')
     } finally {
@@ -1184,7 +1205,7 @@ function BattleRoom(props: BattleRoomProps) {
         await navigator.clipboard.writeText(resultCaption)
         setResultActionMessage('Карточка скачана, подпись и ссылка скопированы.')
       } catch {
-        setResultActionMessage(`Карточка скачана. Ссылка для подписи: ${appUrl}`)
+        setResultActionMessage(`Карточка скачана. Ссылка вызова: ${challengeUrl}`)
       }
     } catch (error) {
       setResultActionMessage(error instanceof Error ? error.message : 'Не удалось подготовить результат.')
