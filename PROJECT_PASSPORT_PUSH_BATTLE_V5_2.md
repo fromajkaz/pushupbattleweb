@@ -3,9 +3,9 @@
 **Обновлено:** 31 декабря 2026 года
 **Репозиторий:** [fromajkaz/pushupbattleweb](https://github.com/fromajkaz/pushupbattleweb)
 **Основная ветка:** `main`
-**Базовый commit перед V5.3:** `0d3a833` — `Add reply-to-challenge flow`
+**V5.3 code commit:** `520d951` — `Add anonymous random matchmaking`
 **Текущий этап:** случайный подбор соперника V5.3 в гостевом режиме
-**Статус:** клиентская V5.3 и SQL-миграция применены; `npm run build` прошёл, RLS/ACL/RPC проверены в Supabase. Vercel deployment и end-to-end сценарии на двух браузерах не подтверждены.
+**Статус:** клиентская V5.3 и SQL-миграция применены; `npm run build` прошёл, RLS/ACL/RPC проверены в Supabase. Vercel отдаёт новый JS bundle; проверка матча на двух браузерах ещё не проводилась.
 
 ## Назначение и ограничения
 
@@ -73,7 +73,7 @@ RPC, используемые клиентом:
 - SQL V5.2 применён 30 декабря. Новые таблицы появились с RLS; проверки `has_table_privilege` подтвердили отсутствие прямого SELECT/INSERT для `anon` и SELECT для `authenticated`. Новые V5.2 RPC существуют и имеют явные ACL для `anon` без `authenticated`.
 - Supabase Security Advisor отмечает ожидаемые anon-вызовы `SECURITY DEFINER` для гостевых RPC и старые legacy endpoints. У `join_push_battle_room` и V5.1 trigger helper остаются старые grants `authenticated`; их удаление отложено отдельной hardening-миграцией после rollout.
 - Legacy token-less heartbeat/leave RPC остаются доступными роли `anon` во время переходного периода. После обновления клиентских копий нужна отдельная миграция, закрывающая старые RPC.
-- Клиент V5.3 использует новые RPC для случайного поиска. SQL уже применён; production deployment Vercel и тестирование на двух устройствах ещё не подтверждены.
+- Клиент V5.3 использует новые RPC для случайного поиска. Production-страница Vercel отдала новый bundle HTTP 200; end-to-end тестирование на двух устройствах ещё не подтверждено.
 
 ## Проверки
 
@@ -81,6 +81,7 @@ RPC, используемые клиентом:
 - Vite предупредил о JS chunk примерно 643 kB после minify; сборка завершилась успешно.
 - SQL в Supabase применён. Новые таблицы и RPC/grants подтверждены read-only запросами.
 - V5.3: метаданные таблицы/ACL/RPC проверены в Supabase; живое сопоставление на двух браузерах ещё не проверено.
+- Production-страница Vercel отдала новый JS bundle `index-BXY7CDxH.js` с кнопкой поиска (HTTP 200). Совместный матч на двух браузерах не проверен.
 - Сценарии двух браузеров, повторного входа, offline outbox, нового guest token и явной паузы ещё не проверены end-to-end.
 - Проверка V5.3 на двух браузерах и production deployment Vercel не выполнялась.
 
@@ -90,10 +91,9 @@ RPC, используемые клиентом:
 
 ## Следующие шаги
 
-1. Проверить, что Vercel завершил deployment коммита `5c57c69`.
+1. Проверить случайный поиск, создание лобби и отмену на двух браузерах.
 2. Проверить на двух браузерах сохранение при reload/закрытии, reconnect, offline очередь, новый токен гостя, паузу и новый матч.
 3. После rollout выполнить отдельную миграцию для закрытия старых token-less RPC и grants trigger helper.
-4. После фактических проверок дополнить changelog и этот паспорт. Не заявлять, что production проверен без end-to-end результата.
 
 ## Возврат в последнее лобби
 
