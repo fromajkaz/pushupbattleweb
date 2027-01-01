@@ -14,7 +14,7 @@ const ROOM_INDEX = 'room-code'
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (!('indexedDB' in window)) {
-      reject(new Error('В этом браузере недоступно локальное хранилище очереди.'))
+      reject(new Error('Local queue storage is unavailable in this browser.'))
       return
     }
 
@@ -27,16 +27,16 @@ function openDatabase(): Promise<IDBDatabase> {
       }
     }
     request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(request.error || new Error('Не удалось открыть локальную очередь.'))
-    request.onblocked = () => reject(new Error('Закрой другую вкладку PUSH BATTLE и попробуй снова.'))
+    request.onerror = () => reject(request.error || new Error('Could not open the local queue.'))
+    request.onblocked = () => reject(new Error('Close the other PUSH BATTLE tab and try again.'))
   })
 }
 
 function transactionDone(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error || new Error('Операция с локальной очередью отменена.'))
-    transaction.onerror = () => reject(transaction.error || new Error('Не удалось обновить локальную очередь.'))
+    transaction.onabort = () => reject(transaction.error || new Error('Local queue operation was cancelled.'))
+    transaction.onerror = () => reject(transaction.error || new Error('Could not update the local queue.'))
   })
 }
 
@@ -59,7 +59,7 @@ export async function getRepEventsForRoom(roomCode: string): Promise<PendingRepE
     const done = transactionDone(transaction)
     const events = await new Promise<PendingRepEvent[]>((resolve, reject) => {
       request.onsuccess = () => resolve(request.result as PendingRepEvent[])
-      request.onerror = () => reject(request.error || new Error('Не удалось прочитать очередь повторений.'))
+      request.onerror = () => reject(request.error || new Error('Could not read the rep queue.'))
     })
     await done
     return events.sort((left, right) => left.clientOccurredAt.localeCompare(right.clientOccurredAt))

@@ -110,7 +110,7 @@ const getLastStoredRoomCode = () => {
 
 const makeRecoveryToken = () => `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '')
 const makeRoomCode = () => Math.random().toString(36).slice(2, 8).toUpperCase()
-const cleanName = (name: string) => name.trim().slice(0, 18) || 'Игрок'
+const cleanName = (name: string) => name.trim().slice(0, 18) || 'Player'
 
 export default function App() {
   const playerId = useMemo(makeId, [])
@@ -250,7 +250,7 @@ export default function App() {
     })
     const snapshot = !error ? asSnapshot(data) : null
     if (!snapshot) {
-      if (error) setMessage(`Не удалось прочитать сохранённый матч: ${error.message}`)
+      if (error) setMessage(`Couldn't load the saved match: ${error.message}`)
       return null
     }
 
@@ -260,10 +260,10 @@ export default function App() {
       const pending = events.filter((event) => event.playerId === playerId && event.matchId === snapshot.match_id)
       setStaleOutboxCount(stale.length)
       applySnapshot(snapshot, pending.length)
-      if (stale.length) setMessage(`В локальной очереди осталось ${stale.length} отжиманий для предыдущего раунда. Их нельзя перенести автоматически.`)
+      if (stale.length) setMessage(`${stale.length} reps from the previous round are still in the local queue. They can't be moved automatically.`)
     } catch (error) {
       applySnapshot(snapshot)
-      setMessage(error instanceof Error ? error.message : 'Не удалось прочитать локальную очередь повторений.')
+      setMessage(error instanceof Error ? error.message : 'Could not read the local rep queue.')
     }
     return snapshot
   }, [applySnapshot, guestToken, hostToken, isHost, playerId, roomCode])
@@ -290,18 +290,18 @@ export default function App() {
             p_client_occurred_at: event.clientOccurredAt,
           })
           if (error) {
-            setMessage('Не удалось отправить часть счёта. Очередь сохранена на этом устройстве и будет отправлена при следующем подключении.')
+            setMessage('Some reps could not sync. Your queue is saved on this device and will sync when you reconnect.')
             return
           }
           const result = data as { accepted?: boolean; reason?: string } | null
           await removeRepEvent(event.eventId)
           if (result?.accepted) acceptedAny = true
-          else setMessage(`Одно отжимание не засчитано сервером (${result?.reason || 'проверь состояние матча'}).`)
+          else setMessage(`A rep wasn't accepted by the server (${result?.reason || 'check the match status'}).`)
         }
         const snapshot = await syncMatchRef.current()
         if (acceptedAny && snapshot) await broadcast('match_updated', { matchId: snapshot.match_id, version: snapshot.version })
       } catch (error) {
-        setMessage(error instanceof Error ? `Очередь повторений сохранена локально: ${error.message}` : 'Очередь повторений сохранена локально.')
+        setMessage(error instanceof Error ? `Rep queue saved on this device: ${error.message}` : 'Rep queue saved on this device.')
       }
     }
     const running = run().finally(() => {
@@ -336,12 +336,12 @@ export default function App() {
       try {
         await enqueueRepEvent(event)
       } catch (error) {
-        setMessage(error instanceof Error ? `Не удалось сохранить повторение локально: ${error.message}` : 'Не удалось сохранить повторение локально.')
+        setMessage(error instanceof Error ? `Could not save this rep locally: ${error.message}` : 'Could not save this rep locally.')
         return
       }
       if (matchIdRef.current !== event.matchId || roomCode !== event.roomCode) {
         setStaleOutboxCount((count) => count + 1)
-        setMessage('Раунд сменился до отправки повторения. Оно осталось в локальной очереди для ручной очистки.')
+        setMessage('The round changed before this rep was sent. It remains in the local queue for manual cleanup.')
         return
       }
       const nextScore = Math.min(queuedSession.target, previousScore + 1)
@@ -357,7 +357,7 @@ export default function App() {
     const normalized = code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
     if (!normalized) return
     if (!playerName.trim()) {
-      setMessage('Сначала введи своё имя.')
+      setMessage('Enter your name first.')
       return
     }
     localStorage.setItem('push-battle-last-room-code', normalized)
@@ -415,17 +415,17 @@ export default function App() {
     else if (savedGuestToken) enterRoom(normalized, false, DEFAULT_TARGET, savedGuestToken)
     else {
       setRoomInput(normalized)
-      setMessage('На этом устройстве не найден ключ доступа к этому лобби. Попроси личную ссылку восстановления.')
+      setMessage('No access key for this lobby was found on this device. Ask for your personal recovery link.')
     }
   }
 
   const startRandomMatchmaking = () => {
     if (!playerName.trim()) {
-      setMessage('Сначала введи своё имя.')
+      setMessage('Enter your name first.')
       return
     }
     if (!supabase) {
-      setMessage('Поиск соперника пока недоступен: Supabase не настроен.')
+      setMessage('Matchmaking is unavailable because Supabase is not configured.')
       return
     }
 
@@ -466,7 +466,7 @@ export default function App() {
       })
       if (error) {
         matchmakingCancelRequestedRef.current = false
-        setMatchmakingError(`Не удалось отменить поиск. ${error.message}`)
+        setMatchmakingError(`Couldn't cancel the search. ${error.message}`)
         return
       }
 
@@ -501,20 +501,20 @@ export default function App() {
       })
       if (cancelled) return
       if (error) {
-        if (!matchmakingCancelRequestedRef.current) setMatchmakingError(`Поиск прервался. ${error.message}`)
+        if (!matchmakingCancelRequestedRef.current) setMatchmakingError(`Search interrupted. ${error.message}`)
         return
       }
       if (matchmakingCancelRequestedRef.current) return
 
       const result = asMatchmakingResult(data)
       if (!result) {
-        setMatchmakingError('Не удалось получить состояние поиска. Попробуй ещё раз.')
+        setMatchmakingError('Could not get the search status. Try again.')
         return
       }
       if (result.state === 'already_in_room') {
         localStorage.removeItem('push-battle-matchmaking-token')
         setMatchmakingToken('')
-        setMessage('Сначала выйди из текущего лобби, потом ищи случайного соперника.')
+        setMessage('Leave your current lobby before looking for a random opponent.')
         setView('home')
         return
       }
@@ -533,7 +533,7 @@ export default function App() {
         }
         void request.then(clearRequest, (error) => {
           if (!cancelled && !matchmakingCancelRequestedRef.current) {
-            setMatchmakingError(error instanceof Error ? `Поиск прервался. ${error.message}` : 'Поиск прервался из-за ошибки сети.')
+            setMatchmakingError(error instanceof Error ? `Search interrupted. ${error.message}` : 'Search interrupted because of a network error.')
           }
           clearRequest()
         })
@@ -548,7 +548,7 @@ export default function App() {
     }
     void firstRequest.then(clearFirstRequest, (error) => {
       if (!cancelled && !matchmakingCancelRequestedRef.current) {
-        setMatchmakingError(error instanceof Error ? `Поиск прервался. ${error.message}` : 'Поиск прервался из-за ошибки сети.')
+        setMatchmakingError(error instanceof Error ? `Search interrupted. ${error.message}` : 'Search interrupted because of a network error.')
       }
       clearFirstRequest()
     })
@@ -563,7 +563,7 @@ export default function App() {
     if (!roomCode || (!isHost && !guestToken)) return
     if (!supabase) {
       setConnection('error')
-      setMessage('Supabase не настроен. Добавь URL и Publishable Key в переменные окружения.')
+      setMessage('Supabase is not configured. Add the project URL and publishable key to your environment variables.')
       return
     }
 
@@ -600,7 +600,7 @@ export default function App() {
       }
       if (error) {
         setConnection('error')
-        setMessage(`Не удалось войти в комнату. Проверь, что миграция PUSH BATTLE V5.2 выполнена в Supabase. Детали: ${error.message}`)
+        setMessage(`Couldn't join the lobby. Check your Supabase setup. Details: ${error.message}`)
         return
       }
 
@@ -639,7 +639,7 @@ export default function App() {
       const initialSnapshot = !initialSnapshotResult.error ? asSnapshot(initialSnapshotResult.data) : null
       if (!initialSnapshot) {
         setConnection('error')
-        setMessage(`Не удалось загрузить сохранённый матч. Проверь SQL-миграцию V5.2. ${initialSnapshotResult.error?.message || ''}`)
+        setMessage(`Couldn't load the saved match. Check your Supabase setup. ${initialSnapshotResult.error?.message || ''}`)
         return
       }
 
@@ -649,10 +649,10 @@ export default function App() {
         const pending = events.filter((event) => event.playerId === playerId && event.matchId === initialSnapshot.match_id)
         setStaleOutboxCount(stale.length)
         applySnapshot(initialSnapshot, pending.length)
-        if (stale.length) setMessage(`Есть ${stale.length} повторений для прошлого раунда. Их можно удалить после проверки.`)
+        if (stale.length) setMessage(`${stale.length} reps from a previous round are available to review and remove.`)
       } catch (error) {
         applySnapshot(initialSnapshot)
-        setMessage(error instanceof Error ? error.message : 'Не удалось открыть локальную очередь повторений.')
+        setMessage(error instanceof Error ? error.message : 'Could not open the local rep queue.')
       }
 
       if (cancelled) return
@@ -703,7 +703,7 @@ export default function App() {
         if (!error && data === false) {
           setRoomAdmitted(false)
           setConnection('error')
-          setMessage('Эта комната уже открыта на другом устройстве. Это подключение больше не управляет матчем.')
+          setMessage('This lobby is open on another device. This connection no longer controls the match.')
           const activeChannel = channelRef.current
           channelRef.current = null
           if (activeChannel) void client.removeChannel(activeChannel)
@@ -732,7 +732,7 @@ export default function App() {
       p_match_id: matchId,
       p_ready: !localReady,
     })
-    if (error) { setMessage(`Не удалось сохранить готовность: ${error.message}`); return }
+    if (error) { setMessage(`Couldn't save your ready status: ${error.message}`); return }
     await syncMatchRef.current()
     await broadcast('match_updated', { matchId })
   }
@@ -746,7 +746,7 @@ export default function App() {
       p_match_id: matchId,
       p_action: action,
     })
-    if (error) { setMessage(`Не удалось изменить матч: ${error.message}`); return }
+    if (error) { setMessage(`Couldn't update the match: ${error.message}`); return }
     await syncMatchRef.current()
     await broadcast('match_updated', { matchId, action })
   }
@@ -759,7 +759,7 @@ export default function App() {
       p_recovery_token: hostToken,
       p_match_id: matchId,
     })
-    if (error) { setMessage(`Новый раунд не создан: ${error.message}`); return }
+    if (error) { setMessage(`Couldn't start a new round: ${error.message}`); return }
     await syncMatchRef.current()
     await broadcast('match_updated', { action: 'new_match' })
   }
@@ -768,9 +768,9 @@ export default function App() {
     try {
       await clearRepEventsForRoom(roomCode, matchId)
       setStaleOutboxCount(0)
-      setMessage('Устаревшая локальная очередь очищена.')
+      setMessage('The old local queue was cleared.')
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Не удалось очистить локальную очередь.')
+      setMessage(error instanceof Error ? error.message : 'Could not clear the local queue.')
     }
   }
 
@@ -794,7 +794,7 @@ export default function App() {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
     } catch {
-      setMessage('Не удалось скопировать ссылку. Можно отправить код комнаты вручную: ' + roomCode)
+      setMessage("Couldn't copy the link. You can send the lobby code manually: " + roomCode)
     }
   }
 
@@ -805,7 +805,7 @@ export default function App() {
       setRecoveryCopied(true)
       window.setTimeout(() => setRecoveryCopied(false), 1800)
     } catch {
-      setMessage('Не удалось скопировать личную ссылку переноса. Открой её вручную на другом устройстве: ' + recoveryUrl)
+      setMessage("Couldn't copy your personal recovery link. Open it manually on your other device: " + recoveryUrl)
     }
   }
 
@@ -819,17 +819,17 @@ export default function App() {
         </header>
         <section className="matchmaking-card">
           <div className="matchmaking-loader"><LoaderCircle className="spin" size={28}/></div>
-          <div className="eyebrow"><span className="live-dot"/> СЛУЧАЙНЫЙ СОПЕРНИК · ДО 25</div>
-          <h1>Ищем<br/><span>соперника.</span></h1>
-          <p className="hero-copy">{displayName}, ищем первого свободного игрока. Как только найдём — откроем лобби автоматически.</p>
-          <div className="matchmaking-target"><span>ЦЕЛЬ ДЛЯ КАЖДОГО</span><strong>25</strong></div>
-          {(matchmakingError || !supabase) && <p className="inline-message">{matchmakingError || 'Поиск недоступен: Supabase не настроен.'}</p>}
-          {matchmakingError && <button className="secondary-button full-width" onClick={() => { setMatchmakingError(''); setMatchmakingRetry((value) => value + 1) }}>Повторить поиск</button>}
+          <div className="eyebrow"><span className="live-dot"/> RANDOM MATCH · FIRST TO 25</div>
+          <h1>Finding your<br/><span>opponent.</span></h1>
+          <p className="hero-copy">Hey, {displayName}. We're looking for the next available player. Your lobby will open automatically.</p>
+          <div className="matchmaking-target"><span>TARGET PER PLAYER</span><strong>25</strong></div>
+          {(matchmakingError || !supabase) && <p className="inline-message">{matchmakingError || 'Matchmaking is unavailable because Supabase is not configured.'}</p>}
+          {matchmakingError && <button className="secondary-button full-width" onClick={() => { setMatchmakingError(''); setMatchmakingRetry((value) => value + 1) }}>Retry search</button>}
           <button className="secondary-button full-width matchmaking-cancel" onClick={() => { void cancelRandomMatchmaking() }} disabled={matchmakingCancelling}>
-            {matchmakingCancelling ? 'Отменяем…' : 'Отменить поиск'}
+            {matchmakingCancelling ? 'Cancelling…' : 'Cancel search'}
           </button>
         </section>
-        <footer className="footer-note">Можно отменить поиск в любой момент.</footer>
+        <footer className="footer-note">You can cancel the search at any time.</footer>
       </main>
     )
   }
@@ -843,17 +843,17 @@ export default function App() {
           <span className="beta-pill">INVITE</span>
         </header>
         <section className="setup-card invite-join-card">
-          <div className="eyebrow"><Users size={15}/> ТЕБЯ ПРИГЛАСИЛИ В СОРЕВНОВАНИЕ</div>
-          <h1 className="invite-title">Войти в<br/><span>лобби.</span></h1>
-          <p className="hero-copy">Ссылка уже содержит код комнаты. Введи имя — и сразу попадёшь к сопернику.</p>
-          <label className="field-label" htmlFor="invite-player-name">ТВОЁ ИМЯ</label>
-          <input id="invite-player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
-          <div className="invite-code-line">КОМНАТА <strong>{roomInput || '—'}</strong></div>
+          <div className="eyebrow"><Users size={15}/> YOU'VE BEEN CHALLENGED</div>
+          <h1 className="invite-title">Join the<br/><span>lobby.</span></h1>
+          <p className="hero-copy">Your invite link already includes the lobby code. Add your name to join your opponent.</p>
+          <label className="field-label" htmlFor="invite-player-name">YOUR NAME</label>
+          <input id="invite-player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="e.g. Alex" maxLength={18}/>
+          <div className="invite-code-line">LOBBY CODE <strong>{roomInput || '—'}</strong></div>
           <button className="primary-button" onClick={() => enterRoom(roomInput, Boolean(hostToken), DEFAULT_TARGET, hostToken || undefined)} disabled={!playerName.trim() || roomInput.trim().length < 4}>
-            {hostToken ? 'Вернуться в своё лобби' : 'Войти в лобби'} <span>→</span>
+            {hostToken ? 'Return to your lobby' : 'Join lobby'} <span>→</span>
           </button>
           {message && <p className="inline-message">{message}</p>}
-          <button className="text-button" onClick={() => { setView('home'); setRoomCode(''); window.history.replaceState({}, '', window.location.pathname) }}>Создать своё соревнование</button>
+          <button className="text-button" onClick={() => { setView('home'); setRoomCode(''); window.history.replaceState({}, '', window.location.pathname) }}>Start your own match</button>
         </section>
       </main>
     )
@@ -868,11 +868,11 @@ export default function App() {
           <span className="beta-pill">ROOM FULL</span>
         </header>
         <section className="setup-card invite-join-card">
-          <div className="eyebrow"><Users size={15}/> СОРЕВНОВАНИЕ</div>
-          <h1 className="invite-title">Комната<br/><span>занята.</span></h1>
-          <p className="hero-copy">{message || 'В этой комнате уже есть два участника. Попроси создателя отправить новую ссылку после завершения текущего матча.'}</p>
-          <div className="invite-code-line">КОД КОМНАТЫ <strong>{roomCode}</strong></div>
-          <button className="primary-button" onClick={leaveRoom}>На главную <span>→</span></button>
+          <div className="eyebrow"><Users size={15}/> PRIVATE MATCH</div>
+          <h1 className="invite-title">Lobby is<br/><span>full.</span></h1>
+          <p className="hero-copy">{message || 'This lobby already has two players. Ask the host for a new invite after the current match ends.'}</p>
+          <div className="invite-code-line">LOBBY CODE <strong>{roomCode}</strong></div>
+          <button className="primary-button" onClick={leaveRoom}>Back to home <span>→</span></button>
         </section>
       </main>
     )
@@ -924,61 +924,61 @@ export default function App() {
         <span className="beta-pill">BETA</span>
       </header>
       <section className="hero-block">
-        <div className="eyebrow"><span className="live-dot" /> REMOTE FITNESS DUEL</div>
-        <h1>Не просто<br/><span>отжимайся.</span><br/>Соревнуйся.</h1>
-        <p className="hero-copy">Брось вызов другу. Камера считает повторения, а счёт обновляется у вас обоих в реальном времени.</p>
+        <div className="eyebrow"><span className="live-dot" /> THE LIVE PUSH-UP BATTLE</div>
+        <h1>Push harder.<br/><span>Come out on top.</span></h1>
+        <p className="hero-copy">Challenge a friend or match with someone new. Your camera counts every rep while your scores update live.</p>
       </section>
       <section className="setup-card">
         {challengeTarget !== null && <div className="challenge-response-card">
-          <div className="eyebrow"><Trophy size={15}/> ТЕБЯ ВЫЗВАЛИ НА ДУЭЛЬ</div>
-          <strong>Цель — {challengeTarget} отжиманий</strong>
-          <p>Создай комнату и отправь её ссылку автору вызова.</p>
+          <div className="eyebrow"><Trophy size={15}/> YOU'VE BEEN CHALLENGED</div>
+          <strong>Target: {challengeTarget} reps</strong>
+          <p>Create a private lobby and send the link back to your challenger.</p>
         </div>}
-        <div className="card-heading"><Users size={18}/><span>{challengeTarget !== null ? 'Ответить на вызов' : 'Играть'}</span></div>
-        <label className="field-label" htmlFor="player-name">ТВОЁ ИМЯ</label>
-        <input id="player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Например, Алекс" maxLength={18}/>
+        <div className="card-heading"><Users size={18}/><span>{challengeTarget !== null ? 'Answer the challenge' : 'Choose how to play'}</span></div>
+        <label className="field-label" htmlFor="player-name">YOUR NAME</label>
+        <input id="player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="e.g. Alex" maxLength={18}/>
         {challengeTarget === null && <div className="random-match-card">
-          <div className="random-match-heading"><span className="live-dot"/><span>СЛУЧАЙНЫЙ СОПЕРНИК</span></div>
-          <strong>Короткий матч до 25</strong>
-          <p>Найдём свободного игрока автоматически.</p>
+          <div className="random-match-heading"><span className="live-dot"/><span>RANDOM OPPONENT</span></div>
+          <strong>First to 25 reps</strong>
+          <p>Get paired with the next available player.</p>
           <button className="primary-button" onClick={startRandomMatchmaking} disabled={!playerName.trim()}>
-            Найти соперника <span>→</span>
+            Find an opponent <span>→</span>
           </button>
         </div>}
-        {challengeTarget === null && <div className="or-divider"><span/>ИЛИ СОЗДАЙ С ЛИЧНЫМ КОДОМ<span/></div>}
-        <label className="field-label" htmlFor="target-count">ЦЕЛЬ ДЛЯ КАЖДОГО ИГРОКА</label>
+        {challengeTarget === null && <div className="or-divider"><span/>OR CREATE A PRIVATE LOBBY<span/></div>}
+        <label className="field-label" htmlFor="target-count">TARGET PER PLAYER</label>
         <div className="target-presets">
           {[25, 50, 100, 200, 500].map((value) => (
             <button key={value} type="button" className={`target-chip ${Number(targetInput) === value ? 'selected' : ''}`} onClick={() => setTargetInput(String(value))}>{value}</button>
           ))}
         </div>
-        <input id="target-count" className="text-input target-input" type="number" inputMode="numeric" min={MIN_TARGET} max={MAX_TARGET} value={targetInput} onChange={(e) => setTargetInput(e.target.value)} placeholder="Своё количество"/>
-        <p className="muted-small">От {MIN_TARGET} до {MAX_TARGET} отжиманий. Другу автоматически передастся та же цель.</p>
+        <input id="target-count" className="text-input target-input" type="number" inputMode="numeric" min={MIN_TARGET} max={MAX_TARGET} value={targetInput} onChange={(e) => setTargetInput(e.target.value)} placeholder="Custom target"/>
+        <p className="muted-small">Choose from {MIN_TARGET} to {MAX_TARGET} reps. Your friend will get the same target.</p>
         <button className="primary-button" onClick={() => enterRoom(makeRoomCode(), true, Number(targetInput) || DEFAULT_TARGET)} disabled={!playerName.trim() || !Number.isFinite(Number(targetInput)) || Number(targetInput) < MIN_TARGET || Number(targetInput) > MAX_TARGET}>
-          {challengeTarget !== null ? 'Ответить на вызов' : 'Создать комнату'} <span>→</span>
+          {challengeTarget !== null ? 'Answer challenge' : 'Create private lobby'} <span>→</span>
         </button>
-        <div className="or-divider"><span/>ИЛИ ВОЙДИ ПО КОДУ<span/></div>
-        <label className="field-label" htmlFor="room-code">КОД ДРУГА</label>
+        <div className="or-divider"><span/>OR JOIN WITH A CODE<span/></div>
+        <label className="field-label" htmlFor="room-code">FRIEND'S LOBBY CODE</label>
         <div className="join-row">
           <input id="room-code" className="text-input code-input" value={roomInput} onChange={(e) => setRoomInput(e.target.value.toUpperCase().slice(0, 8))} placeholder="ABC123" maxLength={8}/>
-          <button className="secondary-button" onClick={enterRoomByCode} disabled={!playerName.trim() || roomInput.trim().length < 4}>Войти</button>
+          <button className="secondary-button" onClick={enterRoomByCode} disabled={!playerName.trim() || roomInput.trim().length < 4}>Join</button>
         </div>
         {lastRoomCode && challengeTarget === null && <div className="last-room-card friend-last-room-card">
           <div className="last-room-info">
-            <span className="last-room-label">ПОСЛЕДНЕЕ ЛОББИ</span>
+            <span className="last-room-label">LAST LOBBY</span>
             <strong>{lastRoomCode}</strong>
           </div>
-          <button className="secondary-button" onClick={returnToLastRoom} disabled={!playerName.trim()}>Вернуться</button>
+          <button className="secondary-button" onClick={returnToLastRoom} disabled={!playerName.trim()}>Return</button>
         </div>}
         {message && <p className="inline-message">{message}</p>}
       </section>
       <div className="feature-row">
-        <div><Camera size={17}/><span>Счёт по камере</span></div>
-        <div><Wifi size={17}/><span>Live-результат</span></div>
-        <div><LockKeyhole size={17}/><span>Видео не передаётся</span></div>
+        <div><Camera size={17}/><span>Camera-powered reps</span></div>
+        <div><Wifi size={17}/><span>Live scores</span></div>
+        <div><LockKeyhole size={17}/><span>Video stays private</span></div>
       </div>
-      {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Для связи двух телефонов нужно один раз подключить Supabase. Инструкция есть в README.</span></div>}
-      <footer className="footer-note">Ставь телефон сбоку, чтобы камера видела плечо, локоть и запястье.</footer>
+      {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Connect Supabase once to play across devices. Setup instructions are in the README.</span></div>}
+      <footer className="footer-note">Place your phone to the side so the camera can see your shoulder, elbow, and wrist.</footer>
     </main>
   )
 }
@@ -1039,7 +1039,7 @@ async function createResultCardFile(data: ResultCardData): Promise<File> {
   canvas.width = 1080
   canvas.height = 1920
   const context = canvas.getContext('2d')
-  if (!context) throw new Error('Не удалось подготовить изображение.')
+  if (!context) throw new Error('Could not prepare the result image.')
 
   const roundedRect = (x: number, y: number, width: number, height: number, radius: number) => {
     context.beginPath()
@@ -1074,7 +1074,7 @@ async function createResultCardFile(data: ResultCardData): Promise<File> {
   context.fillStyle = '#a8ad9a'
   context.font = "800 22px 'DM Sans', sans-serif"
   context.letterSpacing = '4px'
-  context.fillText('ДУЭЛЬ ЗАВЕРШЕНА', 540, 284)
+  context.fillText('MATCH COMPLETE', 540, 284)
   context.letterSpacing = '0px'
 
   context.fillStyle = '#f5f5f4'
@@ -1103,7 +1103,7 @@ async function createResultCardFile(data: ResultCardData): Promise<File> {
     context.fillText(String(score), x + 211, 900)
     context.fillStyle = '#8d949a'
     context.font = "700 20px 'DM Sans', sans-serif"
-    context.fillText('ОТЖИМАНИЙ', x + 211, 948)
+    context.fillText('REPS', x + 211, 948)
     roundedRect(x + 52, 992, 318, 12, 6)
     context.fillStyle = '#373b40'
     context.fill()
@@ -1119,7 +1119,7 @@ async function createResultCardFile(data: ResultCardData): Promise<File> {
   context.fillText('VS', 540, 792)
   context.fillStyle = '#a4a8ad'
   context.font = "600 24px 'DM Sans', sans-serif"
-  context.fillText(`ЦЕЛЬ: ${data.target} НА КАЖДОГО`, 540, 1128)
+  context.fillText(`TARGET: ${data.target} PER PLAYER`, 540, 1128)
 
   roundedRect(108, 1216, 864, 390, 30)
   context.fillStyle = '#20271a'
@@ -1128,21 +1128,21 @@ async function createResultCardFile(data: ResultCardData): Promise<File> {
   context.stroke()
   context.fillStyle = '#c9f36a'
   context.font = "700 46px 'Space Grotesk', sans-serif"
-  context.fillText('СМОЖЕШЬ ПОБИТЬ', 540, 1358)
-  context.fillText('ЭТОТ РЕЗУЛЬТАТ?', 540, 1422)
+  context.fillText('CAN YOU BEAT', 540, 1358)
+  context.fillText('THIS SCORE?', 540, 1422)
   context.fillStyle = '#c4c7cb'
   context.font = "600 27px 'DM Sans', sans-serif"
-  context.fillText('Создай свою дуэль с другом', 540, 1510)
+  context.fillText('Start your own battle', 540, 1510)
   context.fillStyle = '#a7b493'
   context.font = "700 24px 'DM Sans', sans-serif"
   context.fillText(data.appUrl, 540, 1560, 790)
 
   context.fillStyle = '#727980'
   context.font = "600 20px 'DM Sans', sans-serif"
-  context.fillText('КАМЕРА СЧИТАЕТ · ВИДЕО ОСТАЁТСЯ НА УСТРОЙСТВЕ', 540, 1740, 840)
+  context.fillText('CAMERA COUNTS · VIDEO STAYS ON YOUR DEVICE', 540, 1740, 840)
 
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
-  if (!blob) throw new Error('Не удалось сохранить карточку.')
+  if (!blob) throw new Error('Could not save the result card.')
   return new File([blob], 'push-battle-result.png', { type: 'image/png' })
 }
 
@@ -1160,7 +1160,7 @@ function BattleRoom(props: BattleRoomProps) {
   const [cameraAspectRatio, setCameraAspectRatio] = useState('4 / 3')
   const [activeDurationMs, setActiveDurationMs] = useState(0)
   const [timerActive, setTimerActive] = useState(false)
-  const [poseStatus, setPoseStatus] = useState('Камера не запущена')
+  const [poseStatus, setPoseStatus] = useState('Camera is off')
   const [angle, setAngle] = useState<number | null>(null)
   const [counterPhase, setCounterPhase] = useState<'up' | 'down' | 'finding'>('finding')
   const [showSkeletonInfo, setShowSkeletonInfo] = useState(false)
@@ -1226,10 +1226,10 @@ function BattleRoom(props: BattleRoomProps) {
   const startCamera = async (requestedFacing: 'user' | 'environment' = cameraFacing) => {
     setCameraBusy(true)
     setCameraError('')
-    setPoseStatus('Запрашиваем доступ к камере…')
+    setPoseStatus('Requesting camera access…')
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error('Браузер не поддерживает доступ к камере. Открой сайт по HTTPS в Safari или Chrome.')
+        throw new Error('This browser does not support camera access. Open the site over HTTPS in Safari or Chrome.')
       }
       // Prefer the exact requested lens so multi-camera phones don't silently
       // choose another camera. Fall back to ideal for browsers with limited support.
@@ -1246,19 +1246,19 @@ function BattleRoom(props: BattleRoomProps) {
         })
       }
       streamRef.current = stream
-      if (!videoRef.current) throw new Error('Не найден видеопоток.')
+      if (!videoRef.current) throw new Error('Video stream not found.')
       videoRef.current.srcObject = stream
       await videoRef.current.play()
       if (videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
         setCameraAspectRatio(`${videoRef.current.videoWidth} / ${videoRef.current.videoHeight}`)
       }
-      setPoseStatus('Загружаем распознавание позы…')
+      setPoseStatus('Loading pose detection…')
       const landmarker = await createPoseLandmarker()
       landmarkerRef.current = landmarker
       counterRef.current.reset(scoreRef.current)
       lastVideoTimeRef.current = -1
       setCameraActive(true)
-      setPoseStatus('Встань боком к камере и займи верхнюю позицию.')
+      setPoseStatus('Stand sideways to the camera and get into the top position.')
       const loop = () => {
         const video = videoRef.current
         const model = landmarkerRef.current
@@ -1270,9 +1270,9 @@ function BattleRoom(props: BattleRoomProps) {
           setAngle(update.angle)
           setCounterPhase(update.phase)
           if (!update.visible) {
-            setPoseStatus('Не вижу руку. Покажи плечо, локоть и запястье.')
+            setPoseStatus("Can't see your arm. Keep your shoulder, elbow, and wrist in view.")
           } else {
-            setPoseStatus(update.phase === 'down' ? 'Нижняя позиция — возвращайся наверх.' : update.phase === 'finding' ? 'Займи верхнюю позицию отжимания.' : 'Положение распознано. Отжимайся!')
+            setPoseStatus(update.phase === 'down' ? 'At the bottom — push back up.' : update.phase === 'finding' ? 'Get into the top push-up position.' : 'Position locked. Start pushing!')
           }
           // Active-time timer: movement starts the timer; 3.5 seconds without
           // meaningful angle change pauses it. The final idle grace period is
@@ -1321,8 +1321,8 @@ function BattleRoom(props: BattleRoomProps) {
       rafRef.current = requestAnimationFrame(loop)
     } catch (error) {
       stopCamera()
-      setCameraError(error instanceof Error ? error.message : 'Не удалось запустить камеру.')
-      setPoseStatus('Камера не запущена')
+      setCameraError(error instanceof Error ? error.message : 'Could not start the camera.')
+      setPoseStatus('Camera is off')
     } finally {
       setCameraBusy(false)
     }
@@ -1340,16 +1340,16 @@ function BattleRoom(props: BattleRoomProps) {
   const localWon = localScore >= target
   const remoteWon = remoteScore >= target
   const bothReady = Boolean(remote) && localReady && remoteReady
-  const opponentName = remote?.name || remoteName || 'Соперник'
+  const opponentName = remote?.name || remoteName || 'Opponent'
   const resultOutcome = localWon && remoteWon
-    ? 'Оба достигли цели'
+    ? 'Both hit the target'
     : localWon
-      ? `Победа: ${name}`
+      ? `${name} wins`
       : remoteWon
-        ? `Победа: ${opponentName}`
-        : 'Матч завершён'
+        ? `${opponentName} wins`
+        : 'Match complete'
   const challengeUrl = `${window.location.origin}${window.location.pathname}?challenge=1&target=${target}`
-  const resultCaption = `${name} ${localScore} — ${remoteScore} ${opponentName}. Сможешь побить результат? Ответь на вызов: ${challengeUrl}`
+  const resultCaption = `${name} ${localScore} — ${remoteScore} ${opponentName}. Can you beat this score? Take the challenge: ${challengeUrl}`
 
   useEffect(() => {
     if (matchStatus !== 'completed') setResultActionMessage('')
@@ -1384,12 +1384,12 @@ function BattleRoom(props: BattleRoomProps) {
       downloadResultFile(file)
       try {
         await navigator.clipboard.writeText(resultCaption)
-        setResultActionMessage('Карточка скачана, подпись и ссылка вызова скопированы.')
+        setResultActionMessage('Result card downloaded. Caption and challenge link copied.')
       } catch {
-        setResultActionMessage(`Карточка скачана. Ссылка вызова: ${challengeUrl}`)
+        setResultActionMessage(`Result card downloaded. Challenge link: ${challengeUrl}`)
       }
     } catch (error) {
-      setResultActionMessage(error instanceof Error ? error.message : 'Не удалось сохранить карточку.')
+      setResultActionMessage(error instanceof Error ? error.message : 'Could not save the result card.')
     } finally {
       setResultActionBusy(false)
     }
@@ -1404,10 +1404,10 @@ function BattleRoom(props: BattleRoomProps) {
         try {
           await navigator.share({
             files: [file],
-            title: 'Результат Push Battle',
+            title: 'Push Battle result',
             text: resultCaption,
           })
-          setResultActionMessage('Карточка отправлена.')
+          setResultActionMessage('Result card shared.')
           return
         } catch (error) {
           if (error instanceof DOMException && error.name === 'AbortError') return
@@ -1417,12 +1417,12 @@ function BattleRoom(props: BattleRoomProps) {
       downloadResultFile(file)
       try {
         await navigator.clipboard.writeText(resultCaption)
-        setResultActionMessage('Карточка скачана, подпись и ссылка скопированы.')
+        setResultActionMessage('Result card downloaded. Caption and challenge link copied.')
       } catch {
-        setResultActionMessage(`Карточка скачана. Ссылка вызова: ${challengeUrl}`)
+        setResultActionMessage(`Result card downloaded. Challenge link: ${challengeUrl}`)
       }
     } catch (error) {
-      setResultActionMessage(error instanceof Error ? error.message : 'Не удалось подготовить результат.')
+      setResultActionMessage(error instanceof Error ? error.message : 'Could not prepare the result card.')
     } finally {
       setResultActionBusy(false)
     }
@@ -1431,145 +1431,145 @@ function BattleRoom(props: BattleRoomProps) {
   return (
     <main className="page-shell room-shell">
       <header className="room-topbar">
-        <button className="icon-button" onClick={onBack} aria-label="Назад"><ArrowLeft size={19}/></button>
+        <button className="icon-button" onClick={onBack} aria-label="Back"><ArrowLeft size={19}/></button>
         <div className="room-brand"><span className="brand-mark small"><Dumbbell size={15}/></span><span>PUSH BATTLE</span></div>
         <div className={`connection-pill ${connection}`}><span className="status-dot"/>{connection === 'connected' ? 'LIVE' : connection === 'connecting' ? 'CONNECTING' : connection === 'error' ? 'ERROR' : 'OFFLINE'}</div>
       </header>
       <section className="room-code-card">
         <div>
-          <div className="eyebrow">КОМНАТА СОРЕВНОВАНИЯ</div>
+          <div className="eyebrow">BATTLE LOBBY</div>
           <div className="room-code">{roomCode}</div>
-          <div className="muted-small">{connection === 'connected' ? 'Отправь другу ссылку или код' : 'Подключаем и резервируем место…'}</div>
+          <div className="muted-small">{connection === 'connected' ? 'Share the link or code with a friend' : 'Connecting and reserving your spot…'}</div>
         </div>
         <div className="room-link-actions">
-          <button className="copy-button" onClick={onCopy} disabled={connection !== 'connected'}>{copied ? <Check size={17}/> : <Copy size={17}/>} {copied ? 'Скопировано' : connection === 'connected' ? 'Пригласить друга' : 'Подключаем…'}</button>
-          <button className="copy-button recovery-copy-button" onClick={onCopyRecovery} disabled={connection !== 'connected' || !recoveryUrl}>{recoveryCopied ? <Check size={17}/> : <RefreshCw size={17}/>} {recoveryCopied ? 'Ссылка готова' : 'Перенести на другое устройство'}</button>
+          <button className="copy-button" onClick={onCopy} disabled={connection !== 'connected'}>{copied ? <Check size={17}/> : <Copy size={17}/>} {copied ? 'Copied' : connection === 'connected' ? 'Invite a friend' : 'Connecting…'}</button>
+          <button className="copy-button recovery-copy-button" onClick={onCopyRecovery} disabled={connection !== 'connected' || !recoveryUrl}>{recoveryCopied ? <Check size={17}/> : <RefreshCw size={17}/>} {recoveryCopied ? 'Link ready' : 'Move to another device'}</button>
         </div>
       </section>
-      <p className="muted-small host-recovery-note">«Пригласить друга» — общая ссылка для соперника. «Перенести на другое устройство» — твоя личная ссылка. Не отправляй её другому игроку.</p>
+      <p className="muted-small host-recovery-note">“Invite a friend” is the shared opponent link. “Move to another device” is your personal recovery link. Keep it private.</p>
       <section className="scoreboard">
         <div className="score-player">
           <div className="player-avatar self-avatar">{name.slice(0, 1).toUpperCase()}</div>
-          <div className="player-name">{name} <span className="you-label">ТЫ</span></div>
+          <div className="player-name">{name} <span className="you-label">YOU</span></div>
           <div className="player-score">{localScore}<small> / {target}</small></div>
           <div className="score-bar"><span style={{ width: `${Math.min(100, localScore / target * 100)}%` }}/></div>
-          <div className="player-caption">{localWon ? 'ЦЕЛЬ ДОСТИГНУТА' : localReady ? 'ГОТОВ' : 'ТВОЙ СЧЁТ'}</div>
+          <div className="player-caption">{localWon ? 'TARGET REACHED' : localReady ? 'READY' : 'YOUR SCORE'}</div>
         </div>
         <div className="versus">VS</div>
         <div className="score-player">
           <div className="player-avatar opponent-avatar">{remote?.name?.slice(0, 1).toUpperCase() || '?'}</div>
-          <div className="player-name">{remote?.name || remoteName || 'Ожидаем друга'}</div>
+          <div className="player-name">{remote?.name || remoteName || 'Waiting for opponent'}</div>
           <div className="player-score">{remoteScore}<small> / {target}</small></div>
           <div className="score-bar opponent-bar"><span style={{ width: `${Math.min(100, remoteScore / target * 100)}%` }}/></div>
-          <div className="player-caption">{remoteWon ? 'ЦЕЛЬ ДОСТИГНУТА' : remote ? remoteReady ? 'ГОТОВ' : 'ПОДКЛЮЧЁН' : 'НЕ В КОМНАТЕ'}</div>
+          <div className="player-caption">{remoteWon ? 'TARGET REACHED' : remote ? remoteReady ? 'READY' : 'CONNECTED' : 'NOT IN LOBBY'}</div>
         </div>
       </section>
-      {matchStatus === 'completed' && <section className="result-share-section" aria-label="Карточка результата матча">
+      {matchStatus === 'completed' && <section className="result-share-section" aria-label="Match result card">
         <div className="result-share-card">
-          <div className="result-card-kicker"><Trophy size={15}/> ДУЭЛЬ ЗАВЕРШЕНА</div>
+          <div className="result-card-kicker"><Trophy size={15}/> MATCH COMPLETE</div>
           <h2>{resultOutcome}</h2>
           <div className="result-share-score">
             <div className="result-share-player self-result">
               <span>{name}</span>
               <strong>{localScore}</strong>
-              <small>отжиманий</small>
+              <small>reps</small>
             </div>
             <div className="result-share-versus">VS</div>
             <div className="result-share-player opponent-result">
               <span>{opponentName}</span>
               <strong>{remoteScore}</strong>
-              <small>отжиманий</small>
+              <small>reps</small>
             </div>
           </div>
-          <div className="result-share-target">ЦЕЛЬ: {target} НА КАЖДОГО</div>
-          <div className="result-share-cta">Сможешь побить этот результат?</div>
+          <div className="result-share-target">TARGET: {target} PER PLAYER</div>
+          <div className="result-share-cta">Can you beat this score?</div>
           <div className="result-share-url">{window.location.host}</div>
         </div>
         <div className="result-action-row">
           <button className="primary-button" onClick={() => void shareResultCard()} disabled={resultActionBusy}>
-            {resultActionBusy ? <><LoaderCircle className="spin" size={17}/> Готовим…</> : <><Share2 size={17}/> Поделиться результатом</>}
+            {resultActionBusy ? <><LoaderCircle className="spin" size={17}/> Preparing…</> : <><Share2 size={17}/> Share result</>}
           </button>
-          <button className="secondary-button" onClick={() => void downloadResultCard()} disabled={resultActionBusy} aria-label="Скачать карточку результата">
-            <Download size={17}/><span>Скачать</span>
+          <button className="secondary-button" onClick={() => void downloadResultCard()} disabled={resultActionBusy} aria-label="Download result card">
+            <Download size={17}/><span>Download</span>
           </button>
         </div>
-        <p className="muted-small centered">На телефоне можно отправить карточку сразу. Если она скачалась, добавь её к публикации.</p>
+        <p className="muted-small centered">Share the card straight from your phone, or download it and add it to your post.</p>
         {resultActionMessage && <p className="result-action-message" role="status">{resultActionMessage}</p>}
       </section>}
       {started && (
         <section className="workout-timer-card">
           <div>
-            <div className="eyebrow">ВРЕМЯ АКТИВНЫХ ОТЖИМАНИЙ · АВТОПАУЗА</div>
+            <div className="eyebrow">ACTIVE WORKOUT TIME · AUTO-PAUSE</div>
             <div className="workout-timer-value">{formatDuration(activeDurationMs)}</div>
           </div>
-          <span className={`timer-state ${timerActive ? 'active' : ''}`}>{timerActive ? '● АКТИВНО' : activeDurationMs > 0 ? 'ПАУЗА' : 'ОЖИДАНИЕ'}</span>
+          <span className={`timer-state ${timerActive ? 'active' : ''}`}>{timerActive ? '● ACTIVE' : activeDurationMs > 0 ? 'PAUSED' : 'WAITING'}</span>
         </section>
       )}
       <section className="camera-card">
         <div className="camera-heading">
-          <div><span className="eyebrow">ТВОЯ КАМЕРА</span><div className="camera-status">{cameraActive ? 'Распознавание активно' : 'Поставь телефон сбоку'}</div></div>
+          <div><span className="eyebrow">YOUR CAMERA</span><div className="camera-status">{cameraActive ? 'Pose detection is on' : 'Place your phone to the side'}</div></div>
           <div className="camera-indicator">{cameraActive ? <span className="live-dot"/> : <Camera size={17}/>}</div>
         </div>
         <div className="camera-switch-row">
-          <button className={`camera-mode-button ${cameraFacing === 'environment' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'environment') { if (cameraActive) void switchCamera(); else setCameraFacing('environment') } }}>Задняя</button>
-          <button className={`camera-mode-button ${cameraFacing === 'user' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'user') { if (cameraActive) void switchCamera(); else setCameraFacing('user') } }}>Передняя</button>
-          <button className="camera-cycle-button" onClick={() => void switchCamera()} disabled={cameraBusy} aria-label="Переключить камеру"><SwitchCamera size={16}/></button>
+          <button className={`camera-mode-button ${cameraFacing === 'environment' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'environment') { if (cameraActive) void switchCamera(); else setCameraFacing('environment') } }}>Rear</button>
+          <button className={`camera-mode-button ${cameraFacing === 'user' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'user') { if (cameraActive) void switchCamera(); else setCameraFacing('user') } }}>Front</button>
+          <button className="camera-cycle-button" onClick={() => void switchCamera()} disabled={cameraBusy} aria-label="Switch camera"><SwitchCamera size={16}/></button>
         </div>
-        {cameraFacing === 'user' && <button type="button" className="mirror-toggle" onClick={() => setMirrorFrontCamera((value) => !value)}>{mirrorFrontCamera ? 'Зеркало включено' : 'Зеркало выключено'}</button>}
+        {cameraFacing === 'user' && <button type="button" className="mirror-toggle" onClick={() => setMirrorFrontCamera((value) => !value)}>{mirrorFrontCamera ? 'Mirror on' : 'Mirror off'}</button>}
         <div className="video-frame" style={{ aspectRatio: cameraAspectRatio }}>
           <video ref={videoRef} className={`camera-video ${cameraActive ? 'active' : ''} ${cameraFacing === 'user' ? 'front-camera' : ''} ${cameraFacing === 'user' && mirrorFrontCamera ? 'mirrored' : ''}`} playsInline muted />
-          {!cameraActive && <div className="video-placeholder"><Camera size={35}/><span>Предпросмотр камеры появится здесь</span></div>}
+          {!cameraActive && <div className="video-placeholder"><Camera size={35}/><span>Your camera preview will appear here</span></div>}
           {cameraActive && <div className="camera-overlay"><span>{counterPhase === 'down' ? 'DOWN' : counterPhase === 'up' ? 'UP' : 'FINDING POSE'}</span>{angle !== null && <span>{Math.round(angle)}°</span>}</div>}
         </div>
         <p className="pose-status">{poseStatus}</p>
-        <p className="camera-placement-note">Если телефон лежит экраном вверх, фронтальная камера физически смотрит в потолок. Для съёмки сбоку используй заднюю камеру или поставь телефон под наклоном к себе.</p>
+        <p className="camera-placement-note">If your phone is flat with the screen facing up, the front camera points at the ceiling. Use the rear camera or angle your phone toward you to film from the side.</p>
         {cameraError && <div className="error-box">{cameraError}</div>}
         {!cameraActive ? (
           <button className="primary-button" onClick={() => void startCamera()} disabled={cameraBusy}>
-            {cameraBusy ? <><LoaderCircle className="spin" size={18}/> Запускаем…</> : <><Camera size={18}/> Включить камеру</>}
+            {cameraBusy ? <><LoaderCircle className="spin" size={18}/> Starting…</> : <><Camera size={18}/> Turn on camera</>}
           </button>
         ) : (
-          <button className="secondary-button full-width" onClick={stopCamera}><VideoOff size={17}/> Выключить камеру</button>
+          <button className="secondary-button full-width" onClick={stopCamera}><VideoOff size={17}/> Turn off camera</button>
         )}
       </section>
       {!started ? (
         <section className="ready-card">
-          <div className="ready-status-row"><div className={`ready-check ${localReady ? 'done' : ''}`}>{localReady && <Check size={15}/>}</div><span>Ты готов</span><strong>{localReady ? 'ДА' : 'НЕТ'}</strong></div>
-          <div className="ready-status-row"><div className={`ready-check ${remoteReady ? 'done' : ''}`}>{remoteReady && <Check size={15}/>}</div><span>{remote?.name || 'Твой друг'}</span><strong>{remoteReady ? 'ДА' : remote ? 'НЕТ' : 'ОЖИДАНИЕ'}</strong></div>
+          <div className="ready-status-row"><div className={`ready-check ${localReady ? 'done' : ''}`}>{localReady && <Check size={15}/>}</div><span>You're ready</span><strong>{localReady ? 'YES' : 'NO'}</strong></div>
+          <div className="ready-status-row"><div className={`ready-check ${remoteReady ? 'done' : ''}`}>{remoteReady && <Check size={15}/>}</div><span>{remote?.name || 'Your opponent'}</span><strong>{remoteReady ? 'YES' : remote ? 'NO' : 'WAITING'}</strong></div>
           <button className={localReady ? 'secondary-button full-width' : 'primary-button'} onClick={onReady} disabled={!cameraActive}>
-            {localReady ? 'Отменить готовность' : 'Я готов'}
+            {localReady ? 'Undo ready' : "I'm ready"}
           </button>
-          {isHost && <button className="start-button" onClick={onStart} disabled={!bothReady}><Play size={18} fill="currentColor"/> НАЧАТЬ СОРЕВНОВАНИЕ</button>}
-          {!isHost && <p className="muted-small centered">Когда оба игрока будут готовы, создатель комнаты начнёт матч.</p>}
+          {isHost && <button className="start-button" onClick={onStart} disabled={!bothReady}><Play size={18} fill="currentColor"/> START THE MATCH</button>}
+          {!isHost && <p className="muted-small centered">The host will start the match when both players are ready.</p>}
         </section>
       ) : (
         <section className="battle-actions">
           {matchStatus === 'completed' || localWon || remoteWon ? (
-            <div className="winner-banner"><Trophy size={25}/><strong>{localWon && remoteWon ? 'ОБА ДОСТИГЛИ ЦЕЛИ!' : localWon ? 'ТЫ ПОБЕДИЛ!' : `${remote?.name || 'СОПЕРНИК'} ПОБЕДИЛ!`}</strong><span>Результат: {localScore} — {remoteScore}</span></div>
+            <div className="winner-banner"><Trophy size={25}/><strong>{localWon && remoteWon ? 'BOTH HIT THE TARGET!' : localWon ? 'YOU WIN!' : `${remote?.name || 'OPPONENT'} WINS!`}</strong><span>Final score: {localScore} — {remoteScore}</span></div>
           ) : matchStatus === 'paused' ? (
-            <div className="paused-banner"><Pause size={16}/> МАТЧ НА ПАУЗЕ</div>
+            <div className="paused-banner"><Pause size={16}/> MATCH PAUSED</div>
           ) : (
-            <div className="live-banner"><span className="live-dot"/> МАТЧ ИДЁТ <span className="live-total">{total} / {target * 2} всего</span></div>
+            <div className="live-banner"><span className="live-dot"/> MATCH LIVE <span className="live-total">{total} / {target * 2} total</span></div>
           )}
           <div className="action-row">
-            {isLive && <button className="secondary-button" onClick={onDemoRep} title="Тестовый счётчик без камеры">+1 тест</button>}
-            {isLive && <button className="secondary-button" onClick={onPause}><Pause size={16}/> Пауза</button>}
-            {matchStatus === 'paused' && isHost && <button className="primary-button" onClick={onResume} disabled={!remote || connection !== 'connected'}><Play size={16} fill="currentColor"/> Продолжить</button>}
-            {matchStatus === 'paused' && !isHost && <span className="muted-small centered">Создатель комнаты может продолжить матч.</span>}
-            {matchStatus === 'completed' && isHost && <button className="secondary-button" onClick={onReset} disabled={connection !== 'connected'}><RefreshCw size={16}/> Новый раунд</button>}
-            {matchStatus === 'completed' && !isHost && <span className="muted-small centered">Ждём, пока создатель начнёт новый раунд.</span>}
+            {isLive && <button className="secondary-button" onClick={onDemoRep} title="Test counter without the camera">+1 test</button>}
+            {isLive && <button className="secondary-button" onClick={onPause}><Pause size={16}/> Pause</button>}
+            {matchStatus === 'paused' && isHost && <button className="primary-button" onClick={onResume} disabled={!remote || connection !== 'connected'}><Play size={16} fill="currentColor"/> Resume</button>}
+            {matchStatus === 'paused' && !isHost && <span className="muted-small centered">The host can resume the match.</span>}
+            {matchStatus === 'completed' && isHost && <button className="secondary-button" onClick={onReset} disabled={connection !== 'connected'}><RefreshCw size={16}/> New round</button>}
+            {matchStatus === 'completed' && !isHost && <span className="muted-small centered">Waiting for the host to start a new round.</span>}
           </div>
-          {isLive && <p className="muted-small centered">Кнопка +1 — только для проверки связи, не для официального результата.</p>}
+          {isLive && <p className="muted-small centered">The +1 button is for connection checks only, not for official scores.</p>}
         </section>
       )}
-      {staleOutboxCount > 0 && <div className="inline-message">Для этого лобби есть {staleOutboxCount} отжиманий из прошлого раунда. <button className="text-button inline-clear-button" onClick={onClearStaleOutbox}>Удалить очередь</button></div>}
-      {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Realtime ещё не подключён. Добавь URL и publishable key Supabase в файл .env, затем перезапусти проект.</span></div>}
-      {connection === 'error' && <div className="error-box">Не удалось подключиться к комнате. Проверь настройки Supabase и интернет-соединение.</div>}
-      <section className="privacy-note"><ShieldCheck size={17}/><span>Подсчёт выполняется на твоём устройстве. Видео пока не передаётся сопернику.</span></section>
+      {staleOutboxCount > 0 && <div className="inline-message">This lobby has {staleOutboxCount} reps from a previous round. <button className="text-button inline-clear-button" onClick={onClearStaleOutbox}>Clear queue</button></div>}
+      {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Realtime isn't connected yet. Add the Supabase URL and publishable key to .env, then restart the project.</span></div>}
+      {connection === 'error' && <div className="error-box">Couldn't connect to the lobby. Check your Supabase settings and internet connection.</div>}
+      <section className="privacy-note"><ShieldCheck size={17}/><span>Reps are counted on your device. Your video is never sent to your opponent.</span></section>
       {props.message && <div className="inline-message">{props.message}</div>}
-      <footer className="safety-note">Это экспериментальный счётчик. Проверяйте технику выполнения самостоятельно, делайте перерывы и прекращайте упражнение при боли или головокружении.</footer>
-      <button className="text-button" onClick={() => setShowSkeletonInfo(!showSkeletonInfo)}>{showSkeletonInfo ? 'Скрыть подсказки' : 'Как правильно поставить телефон?'}</button>
-      {showSkeletonInfo && <div className="hint-box">Поставь телефон на устойчивую поверхность сбоку от себя. Камера должна видеть плечо, локоть и запястье на протяжении всего движения. Полностью войди в кадр. Счёт засчитывается после полного опускания и устойчивого возвращения в верхнюю позицию.</div>}
+      <footer className="safety-note">This is an experimental rep counter. Check your form, take breaks, and stop if you feel pain or dizziness.</footer>
+      <button className="text-button" onClick={() => setShowSkeletonInfo(!showSkeletonInfo)}>{showSkeletonInfo ? 'Hide setup tips' : 'How should I position my phone?'}</button>
+      {showSkeletonInfo && <div className="hint-box">Place your phone on a stable surface beside you. Keep your shoulder, elbow, and wrist in view throughout the movement. Stay fully in frame. A rep counts after you lower all the way down and return steadily to the top position.</div>}
     </main>
   )
 }
