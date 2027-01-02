@@ -1352,6 +1352,14 @@ function BattleRoom(props: BattleRoomProps) {
   const [resultActionBusy, setResultActionBusy] = useState(false)
   const [resultActionMessage, setResultActionMessage] = useState('')
   const videoRef = useRef<HTMLVideoElement>(null)
+  const previewScoreRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const score = previewScoreRef.current
+    if (cameraActive && score?.offsetHeight) {
+      score.scrollIntoView({ block: 'start', behavior: 'instant' })
+    }
+  }, [cameraActive, started])
   const streamRef = useRef<MediaStream | null>(null)
   const landmarkerRef = useRef<PoseLandmarker | null>(null)
   const rafRef = useRef<number | null>(null)
@@ -1761,6 +1769,13 @@ function BattleRoom(props: BattleRoomProps) {
                       </button>
                     )}
                   </div>
+                  {cameraActive && (
+                    <div className="preview-score" ref={previewScoreRef} role="group" aria-label="Match score">
+                      <span>YOU <b>{localScore}</b></span>
+                      <span>First to {target}</span>
+                      <span><b>{remote || started ? remoteScore : '–'}</b> RIVAL</span>
+                    </div>
+                  )}
                   <div className="lens">
                     <video ref={videoRef} className={`camera-video ${cameraActive ? 'active' : ''} ${cameraFacing === 'user' ? 'front-camera' : ''} ${cameraFacing === 'user' && mirrorFrontCamera ? 'mirrored' : ''}`} playsInline muted />
                     {!cameraActive && <div className="video-placeholder"><Camera size={35} aria-label="Camera off"/></div>}

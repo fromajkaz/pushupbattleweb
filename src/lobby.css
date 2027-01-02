@@ -149,6 +149,7 @@
   object-fit: contain;
 }
 .lobby .camera-toggle { min-height: 50px; }
+.lobby .preview-score { display: none; }
 .lobby .video-placeholder { color: #b8bdc7; }
 .lobby .camera-overlay span {
   color: var(--accent);
@@ -219,6 +220,28 @@
   .lobby .viewfinder > button { order: -3; min-height: 48px; }
   .lobby .device { order: -2; }
   .lobby .viewfinder .problem { order: -4; }
+  .lobby .preview-score {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    scroll-margin-top: 12px;
+    color: var(--dim);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+  }
+  .lobby .preview-score span {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .lobby .preview-score b {
+    font: 400 clamp(36px, 11cqw, 54px)/1 var(--display);
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+  .lobby .preview-score span:first-child b { color: var(--accent); }
   .lobby .tail { text-align: center; font-size: 11px; }
 }
 @container (max-width: 356px) {
