@@ -322,6 +322,22 @@ body:has(.pb-frame) { background: #050505; }
 .pb-frame .home-nav {
   margin-top: -6px;
 }
+.pb-frame .return-lobby {
+  min-height: 44px;
+  gap: 8px;
+  border-top: 1px solid var(--edge);
+  font-size: 14px;
+  padding-inline: 0;
+}
+.pb-frame .return-lobby b {
+  color: var(--accent);
+  letter-spacing: .06em;
+}
+@container (min-width: 631px) {
+  .pb-frame .home:has(.return-lobby) .mast {
+    font-size: min(12.5cqw, calc(18.5dvh - 22px), 190px);
+  }
+}
 .pb-frame .home-nav:before {
   content: '';
   height: 15px;

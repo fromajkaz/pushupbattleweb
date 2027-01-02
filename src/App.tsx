@@ -15,7 +15,7 @@ import { isSupabaseConfigured, supabase, type BattleChannel, type PlayerState } 
 import { clearRepEventsForRoom, enqueueRepEvent, getRepEventsForRoom, removeRepEvent } from './lib/repOutbox'
 
 type View = 'home' | 'join' | 'room' | 'denied' | 'matchmaking'
-type LobbyDenial = 'full' | 'offline' | 'invalid' | 'moved' | 'disconnected'
+type LobbyDenial = 'full' | 'offline' | 'invalid' | 'moved'
 const lobbyDenials = {
   full: {
     icon: LockKeyhole, title: 'Lobby is', accent: 'full.',
@@ -32,10 +32,6 @@ const lobbyDenials = {
   moved: {
     icon: Smartphone, title: 'Device', accent: 'changed.',
     detail: 'Your place is active on another device. This device no longer controls the match.',
-  },
-  disconnected: {
-    icon: TriangleAlert, title: 'Connection', accent: 'lost.',
-    detail: 'Your place in this lobby is no longer active. Reconnect to load the saved match on this device.',
   },
 }
 type RemotePlayer = PlayerState | null
@@ -121,7 +117,7 @@ const getGuestRecoveryToken = (roomCode: string) => {
 
 const getLastStoredRoomCode = () => {
   const saved = (localStorage.getItem('push-battle-last-room-code') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
-  if (saved) return saved
+  if (saved && (localStorage.getItem(`push-battle-host-token:${saved}`) || localStorage.getItem(`push-battle-guest-token:${saved}`))) return saved
   for (let index = localStorage.length - 1; index >= 0; index -= 1) {
     const key = localStorage.key(index) || ''
     const prefix = key.startsWith('push-battle-host-token:')
@@ -193,7 +189,12 @@ export default function App() {
   const localScoreRef = useRef(0)
   const repAppendRef = useRef<Promise<void>>(Promise.resolve())
   const flushInFlightRef = useRef<Promise<void> | null>(null)
-  const syncMatchRef = useRef<() => Promise<MatchSnapshot | null>>(async () => null)
+  const syncMatchRef = useRef<(restore?: boolean) => Promise<MatchSnapshot | null>>(async () => null)
+  const restoreOnly = useRef(Boolean(initialInviteCode && initialInviteCode === lastRoomCode &&
+    (initialHostToken || initialGuestToken) && !new URLSearchParams(location.search).has('host') &&
+    !new URLSearchParams(location.search).has('guest')))
+  const needsRestore = useRef(false)
+  const channelReady = useRef(false)
   const roomSession = useRef(0)
   const roomTransition = useRef<Promise<void>>(Promise.resolve())
   const flushOutboxRef = useRef<() => Promise<void>>(async () => undefined)
@@ -214,12 +215,6 @@ export default function App() {
   useEffect(() => {
     if (roomCode && !isHost && guestToken) localStorage.setItem(`push-battle-guest-token:${roomCode}`, guestToken)
   }, [roomCode, isHost, guestToken])
-
-  useEffect(() => {
-    if (!roomCode) return
-    localStorage.setItem('push-battle-last-room-code', roomCode)
-    setLastRoomCode(roomCode)
-  }, [roomCode])
 
   // Remove private bearer tokens from the address bar after reading them.
   useEffect(() => {
@@ -275,40 +270,65 @@ export default function App() {
     if (opponentName) setRemoteName(opponentName)
   }, [])
 
-  const handleRoomError = useCallback((error: { message: string } | null, session: number) => {
-    if (session !== roomSession.current) return true
-    const lostSeat = error?.message === 'participant_not_admitted'
-    const invalidKey = error && ['invalid_host_recovery_token', 'invalid_guest_recovery_token', 'invalid_recovery_token'].includes(error.message)
-    if (!lostSeat && !invalidKey) return false
+  const denyRoom = useCallback((reason: LobbyDenial) => {
     roomSession.current++
     setRoomAdmitted(false)
     setConnection('error')
-    setDenial(lostSeat ? 'disconnected' : 'invalid')
+    setDenial(reason)
     setMessage('')
     setView('denied')
-    return true
   }, [])
 
-  const syncMatch = useCallback(async (): Promise<MatchSnapshot | null> => {
+  const handleRoomError = useCallback((error: { message: string } | null, session: number) => {
+    if (session !== roomSession.current) return true
+    if (!error) return false
+    if (error.message === 'participant_not_admitted') {
+      needsRestore.current = true
+      setConnection('connecting')
+    } else if (['invalid_host_recovery_token', 'invalid_guest_recovery_token', 'invalid_recovery_token', 'room_not_found'].includes(error.message)) {
+      denyRoom('invalid')
+    } else {
+      return false
+    }
+    return true
+  }, [denyRoom])
+
+  const syncMatch = useCallback(async (restore = false): Promise<MatchSnapshot | null> => {
     if (!supabase || !roomCode) return null
     const session = roomSession.current
     const token = isHost ? hostToken : guestToken
-    const { data, error } = await supabase.rpc('get_or_create_push_battle_match_v1', {
+    const args = {
       p_room_code: roomCode,
       p_player_id: playerId,
       p_recovery_token: token,
-    })
+    }
+    const recovering = restore || needsRestore.current
+    const { data, error } = recovering
+      ? await supabase.rpc('restore_push_battle_seat_v1', { ...args, p_player_name: cleanName(playerName) })
+      : await supabase.rpc('get_or_create_push_battle_match_v1', args)
+    if (session !== roomSession.current) return null
+    if (error?.message === 'participant_not_admitted' && !recovering) {
+      needsRestore.current = true
+      setConnection('connecting')
+      return syncMatch(true)
+    }
     if (handleRoomError(error, session)) return null
     const snapshot = !error ? asSnapshot(data) : null
     if (!snapshot) {
-      if (error) setMessage(`Couldn't load the saved match: ${error.message}`)
+      if (recovering && !error) denyRoom(data?.reason === 'moved' ? 'moved' : 'invalid')
+      else if (error?.code === 'PGRST202') {
+        setConnection('error')
+        setMessage('Lobby recovery is temporarily unavailable.')
+      }
+      else setConnection('connecting')
       return null
     }
+    needsRestore.current = false
 
     try {
       const events = await getRepEventsForRoom(roomCode)
       if (session !== roomSession.current) return null
-      setMessage(current => current.startsWith("Couldn't load the saved match:") ? '' : current)
+      setMessage(current => current.startsWith('Some reps could not sync.') ? '' : current)
       const stale = events.filter((event) => event.playerId === playerId && event.matchId !== snapshot.match_id)
       const pending = events.filter((event) => event.playerId === playerId && event.matchId === snapshot.match_id)
       setStaleOutboxCount(stale.length)
@@ -319,8 +339,9 @@ export default function App() {
       applySnapshot(snapshot)
       setMessage(error instanceof Error ? error.message : 'Could not read the local rep queue.')
     }
+    if (channelReady.current && navigator.onLine) setConnection('connected')
     return snapshot
-  }, [applySnapshot, guestToken, handleRoomError, hostToken, isHost, playerId, roomCode])
+  }, [applySnapshot, denyRoom, guestToken, handleRoomError, hostToken, isHost, playerId, playerName, roomCode])
 
   useEffect(() => { syncMatchRef.current = syncMatch }, [syncMatch])
 
@@ -409,15 +430,14 @@ export default function App() {
     return task
   }, [matchStatus, playerId, roomCode])
 
-  const enterRoom = (code: string, host: boolean, requestedTarget = DEFAULT_TARGET, recoveryToken?: string) => {
+  const enterRoom = (code: string, host: boolean, requestedTarget = DEFAULT_TARGET, recoveryToken?: string, restore = false) => {
     const normalized = code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
     if (!normalized) return
     if (!playerName.trim()) {
       setMessage('Enter your name first.')
       return
     }
-    localStorage.setItem('push-battle-last-room-code', normalized)
-    setLastRoomCode(normalized)
+    restoreOnly.current = restore
     localStorage.setItem('push-battle-name', cleanName(playerName))
     const target = host ? Math.min(MAX_TARGET, Math.max(MIN_TARGET, Math.trunc(requestedTarget))) : DEFAULT_TARGET
     const token = host ? (recoveryToken || localStorage.getItem(`push-battle-host-token:${normalized}`) || makeRecoveryToken()) : ''
@@ -468,8 +488,8 @@ export default function App() {
     if (!normalized) return
     const savedHostToken = localStorage.getItem(`push-battle-host-token:${normalized}`) || ''
     const savedGuestToken = localStorage.getItem(`push-battle-guest-token:${normalized}`) || ''
-    if (savedHostToken) enterRoom(normalized, true, DEFAULT_TARGET, savedHostToken)
-    else if (savedGuestToken) enterRoom(normalized, false, DEFAULT_TARGET, savedGuestToken)
+    if (savedHostToken) enterRoom(normalized, true, DEFAULT_TARGET, savedHostToken, true)
+    else if (savedGuestToken) enterRoom(normalized, false, DEFAULT_TARGET, savedGuestToken, true)
     else {
       setRoomInput(normalized)
       setMessage('No access key for this lobby was found on this device. Ask for your personal recovery link.')
@@ -629,6 +649,11 @@ export default function App() {
     let channel: BattleChannel | null = null
     let cancelled = false
     let reserved = false
+    let retryTimer: number | undefined
+    let retryDelay = 1000
+    const restore = restoreOnly.current
+    needsRestore.current = false
+    channelReady.current = false
     const session = ++roomSession.current
     const token = isHost ? hostToken : guestToken
     const leave = () => client.rpc('leave_push_battle_room_v2', { p_room_code: roomCode, p_player_id: playerId, p_recovery_token: token })
@@ -637,7 +662,7 @@ export default function App() {
     setRoomAdmitted(false)
     setMessage('')
 
-    const setupRoom = async () => {
+    const claimSeat = async () => {
       if (cancelled) return
       const { data, error } = isHost && hostToken
         ? await client.rpc('claim_push_battle_host_v4', {
@@ -660,17 +685,13 @@ export default function App() {
         return
       }
       if (error) {
-        setConnection('error')
-        setMessage(`Couldn't join the lobby. Check your Supabase setup. Details: ${error.message}`)
+        if (error.code && !error.code.startsWith('08') && error.code !== '57014') denyRoom('invalid')
         return
       }
 
       const admission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean; reason?: string } | null
       if (!admission?.allowed) {
-        setRoomAdmitted(false)
-        setConnection('error')
-        setDenial(admission?.reason === 'room_full' ? 'full' : admission?.reason === 'host_not_found' ? 'offline' : 'invalid')
-        setView('denied')
+        denyRoom(admission?.reason === 'room_full' ? 'full' : admission?.reason === 'host_not_found' ? 'offline' : 'invalid')
         return
       }
       reserved = true
@@ -693,72 +714,62 @@ export default function App() {
         })
       }
 
-      const initialSnapshotResult = await client.rpc('get_or_create_push_battle_match_v1', {
-        p_room_code: roomCode,
-        p_player_id: playerId,
-        p_recovery_token: token,
-      })
-      if (handleRoomError(initialSnapshotResult.error, session)) return
-      const initialSnapshot = !initialSnapshotResult.error ? asSnapshot(initialSnapshotResult.data) : null
+    }
+
+    const setupRoom = async () => {
+      if (cancelled || session !== roomSession.current) return
+      if (!restore && !reserved) await claimSeat()
+      if (cancelled || session !== roomSession.current) return
+      const initialSnapshot = restore || reserved ? await syncMatchRef.current(restore) : null
+      if (cancelled || session !== roomSession.current) return
       if (!initialSnapshot) {
-        setConnection('error')
-        setMessage(`Couldn't load the saved match. Check your Supabase setup. ${initialSnapshotResult.error?.message || ''}`)
+        retryTimer = window.setTimeout(connect, retryDelay)
+        retryDelay = Math.min(retryDelay * 2, 8000)
         return
       }
 
-      try {
-        const events = await getRepEventsForRoom(roomCode)
-        if (cancelled) return
-        const stale = events.filter((event) => event.playerId === playerId && event.matchId !== initialSnapshot.match_id)
-        const pending = events.filter((event) => event.playerId === playerId && event.matchId === initialSnapshot.match_id)
-        setStaleOutboxCount(stale.length)
-        applySnapshot(initialSnapshot, pending.length)
-        if (stale.length) setMessage(`${stale.length} reps from a previous round are available to review and remove.`)
-      } catch (error) {
-        if (cancelled) return
-        applySnapshot(initialSnapshot)
-        setMessage(error instanceof Error ? error.message : 'Could not open the local rep queue.')
-      }
-
-      if (cancelled) return
+      reserved = true
+      localStorage.setItem('push-battle-last-room-code', roomCode)
+      setLastRoomCode(roomCode)
       if (isHost && hostToken) localStorage.setItem(`push-battle-host-token:${roomCode}`, hostToken)
       setRoomAdmitted(true)
-      setView('room')
       channel = client.channel(`push-battle:${roomCode}`, { config: { broadcast: { self: false }, private: false } })
       channelRef.current = channel
       channel
         .on('broadcast', { event: 'match_updated' }, () => { if (!cancelled) void syncMatchRef.current() })
         .on('broadcast', { event: 'hello' }, () => { void channel?.send({ type: 'broadcast', event: 'match_updated', payload: {} }) })
         .subscribe((status) => {
-          if (cancelled) return
+          if (cancelled || session !== roomSession.current) return
+          channelReady.current = status === 'SUBSCRIBED'
           if (status === 'SUBSCRIBED') {
-            setConnection('connected')
+            void syncMatchRef.current()
             void channel?.send({ type: 'broadcast', event: 'hello', payload: {} })
             void channel?.send({ type: 'broadcast', event: 'match_updated', payload: { matchId: initialSnapshot.match_id } })
-          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-            setConnection('error')
+          } else {
+            setConnection('connecting')
           }
         })
     }
 
     // Finish a previous claim or leave before reclaiming the same seat.
-    roomTransition.current = roomTransition.current.then(setupRoom).catch(() => {
-      if (!cancelled) {
-        setConnection('error')
-        setMessage("Couldn't connect to the lobby. Check your connection and try again.")
-      }
-    })
+    const connect = () => {
+      roomTransition.current = roomTransition.current.then(setupRoom).catch(() => {
+        if (!cancelled) retryTimer = window.setTimeout(connect, 8000)
+      })
+    }
+    connect()
     return () => {
       cancelled = true
+      window.clearTimeout(retryTimer)
       const shouldLeave = reserved && session === roomSession.current
       roomSession.current++
       if (channel) {
         if (channelRef.current === channel) channelRef.current = null
         void client.removeChannel(channel)
       }
-      if (shouldLeave) roomTransition.current = roomTransition.current.then(async () => { await leave() })
+      if (shouldLeave) roomTransition.current = roomTransition.current.then(async () => { await leave() }).catch(() => undefined)
     }
-  }, [applySnapshot, handleRoomError, roomCode, playerId, playerName, isHost, hostToken, guestToken, view])
+  }, [denyRoom, roomCode, playerId, playerName, isHost, hostToken, guestToken, view])
 
   useEffect(() => {
     if (!roomCode || !roomAdmitted || !supabase) return
@@ -766,8 +777,8 @@ export default function App() {
     const token = isHost ? hostToken : guestToken
     const session = roomSession.current
     let heartbeatInFlight = false
-    const heartbeat = window.setInterval(async () => {
-      if (heartbeatInFlight) return
+    const heartbeat = async () => {
+      if (heartbeatInFlight || session !== roomSession.current || !navigator.onLine) return
       heartbeatInFlight = true
       try {
         const { data, error } = await client.rpc('heartbeat_push_battle_room_v2', {
@@ -775,23 +786,36 @@ export default function App() {
           p_player_id: playerId,
           p_recovery_token: token,
         })
-        if (handleRoomError(error, session)) return
-        if (!error && data === false) {
-          roomSession.current++
-          setRoomAdmitted(false)
-          setConnection('error')
-          setDenial('moved')
-          setView('denied')
-        } else if (!error) {
-          await syncMatchRef.current()
-          await flushOutboxRef.current()
+        if (session !== roomSession.current) return
+        if (error?.message === 'participant_not_admitted') {
+          needsRestore.current = true
+          setConnection('connecting')
+        } else if (handleRoomError(error, session)) return
+        else if (error) {
+          setConnection('connecting')
+          return
+        } else if (data === false) {
+          denyRoom('moved')
+          return
         }
+        if (await syncMatchRef.current()) await flushOutboxRef.current()
       } finally {
         heartbeatInFlight = false
       }
-    }, 8000)
-    return () => window.clearInterval(heartbeat)
-  }, [roomCode, roomAdmitted, playerId, isHost, hostToken, guestToken, handleRoomError])
+    }
+    const offline = () => setConnection('connecting')
+    const visible = () => { if (!document.hidden) void heartbeat() }
+    const interval = window.setInterval(heartbeat, 8000)
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', heartbeat)
+    document.addEventListener('visibilitychange', visible)
+    return () => {
+      window.clearInterval(interval)
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', heartbeat)
+      document.removeEventListener('visibilitychange', visible)
+    }
+  }, [roomCode, roomAdmitted, playerId, isHost, hostToken, guestToken, handleRoomError, denyRoom])
 
   useEffect(() => {
     if (roomAdmitted && connection === 'connected' && matchId) void flushOutbox()
@@ -952,12 +976,7 @@ export default function App() {
             <p className="read">{detail}</p>
             <div className="form">
               <div className="strip"><span>Lobby code</span><b>{roomCode}</b></div>
-              {denial === 'disconnected' && (
-                <button className="btnx" onClick={() => { setConnection('connecting'); setView('room') }}>
-                  Reconnect <ArrowRight className="glyph" />
-                </button>
-              )}
-              <button className={denial === 'disconnected' ? 'bare' : 'btnx'} onClick={leaveRoom}>
+              <button className="btnx" onClick={leaveRoom}>
                 Back to home <ArrowRight className="glyph" />
               </button>
             </div>
@@ -976,7 +995,7 @@ export default function App() {
           <section className="status-stage">
             <div className="search-pulse" aria-hidden="true" />
             <div className="legend">Lobby {roomCode}</div>
-            <h1 role="status"><span className="word">Opening</span> <span className="word accent">lobby…</span></h1>
+            <h1 role="status"><span className="word">{restoreOnly.current ? 'Returning to' : 'Opening'}</span> <span className="word accent">lobby…</span></h1>
             <p className="read">Checking your place and loading the match.</p>
             <button className="bare" onClick={leaveRoom}><ArrowLeft className="glyph" /> Back to home</button>
           </section>
@@ -1103,6 +1122,11 @@ export default function App() {
                     <button className="bare" onClick={() => showMode('private')}>Create lobby <ArrowUpRight className="glyph" /></button>
                     <button className="bare" onClick={() => showMode('code')}>Join by code <ArrowUpRight className="glyph" /></button>
                   </div>
+                  {lastRoomCode && (
+                    <button className="bare return-lobby" onClick={returnToLastRoom} disabled={!hasName}>
+                      <RefreshCw className="glyph" /> Return to lobby <b>{lastRoomCode}</b>
+                    </button>
+                  )}
                 </>
               ) : byCode ? (
                 <>
@@ -1609,7 +1633,7 @@ function BattleRoom(props: BattleRoomProps) {
           <button className="bare leave" onClick={onBack}><ArrowLeft size={16}/> Leave lobby</button>
           <BattleBrand />
           <span className={connected ? 'online' : 'online disconnected'} role="status">
-            {connected ? 'Connected' : connection === 'connecting' ? 'Connecting' : 'Offline'}
+            {connected ? 'Connected' : connection === 'connecting' ? 'Reconnecting' : 'Offline'}
           </span>
         </header>
         <div className="room">
