@@ -1359,7 +1359,7 @@ function BattleRoom(props: BattleRoomProps) {
     if (cameraActive && score?.offsetHeight) {
       score.scrollIntoView({ block: 'start', behavior: 'instant' })
     }
-  }, [cameraActive, started])
+  }, [cameraActive, started, isLive])
   const streamRef = useRef<MediaStream | null>(null)
   const landmarkerRef = useRef<PoseLandmarker | null>(null)
   const rafRef = useRef<number | null>(null)
@@ -1625,6 +1625,13 @@ function BattleRoom(props: BattleRoomProps) {
   }
 
   const connected = connection === 'connected'
+  const pauseControl = isLive ? (
+    <button className="btnx" onClick={onPause} disabled={!connected}><Pause size={16}/> Pause</button>
+  ) : matchStatus === 'paused' && isHost ? (
+    <button className="btnx" onClick={onResume} disabled={!remote || !connected}><Play size={16} fill="currentColor"/> Resume</button>
+  ) : null
+  const pauseHint = matchStatus !== 'paused' ? '' : !connected ? 'Reconnecting…'
+    : !remote ? 'Waiting for opponent to reconnect.' : !isHost ? 'Waiting for the host to tap Resume.' : ''
   const lobbyStatus = !connected ? (connection === 'connecting' ? 'Connecting…' : 'Connection lost')
     : !remote ? 'Waiting for a friend' : bothReady ? 'Both ready'
     : localReady ? 'Waiting for opponent' : 'Get ready'
@@ -1748,12 +1755,8 @@ function BattleRoom(props: BattleRoomProps) {
                         <b>{formatDuration(activeDurationMs)}</b>
                         <span>{timerActive ? 'Active' : activeDurationMs > 0 || !isLive ? 'Paused' : 'Waiting for motion'}</span>
                       </div>
-                      <div className="actions">
-                        {isLive && <button className="btnx" onClick={onPause}><Pause size={16}/> Pause</button>}
-                        {matchStatus === 'paused' && isHost && <button className="btnx" onClick={onResume} disabled={!remote || connection !== 'connected'}><Play size={16} fill="currentColor"/> Resume</button>}
-                        {matchStatus === 'paused' && !isHost && <span className="guidance">The host can resume the match.</span>}
-                      </div>
-                      {matchStatus === 'paused' && isHost && <p className="guidance">Both players must be connected to resume.</p>}
+                      {pauseControl && <div className="actions">{pauseControl}</div>}
+                      {pauseHint && <p className="guidance">{pauseHint}</p>}
                     </section>
                   )}
                 </section>
@@ -1772,8 +1775,9 @@ function BattleRoom(props: BattleRoomProps) {
                   {cameraActive && (
                     <div className="preview-score" ref={previewScoreRef} role="group" aria-label="Match score">
                       <span>YOU <b>{localScore}</b></span>
-                      <span>First to {target}</span>
+                      {pauseControl || <span>{matchStatus === 'paused' ? 'Paused' : `First to ${target}`}</span>}
                       <span><b>{remote || started ? remoteScore : '–'}</b> RIVAL</span>
+                      {pauseHint && <p role="status">{pauseHint}</p>}
                     </div>
                   )}
                   <div className="lens">

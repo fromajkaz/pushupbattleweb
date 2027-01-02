@@ -222,6 +222,7 @@
   .lobby .viewfinder .problem { order: -4; }
   .lobby .preview-score {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
     gap: 6px;
@@ -230,6 +231,19 @@
     font-size: 11px;
     font-weight: 700;
     text-transform: uppercase;
+  }
+  .lobby .duel:has(.preview-score) .match-actions :is(.actions, .guidance) { display: none; }
+  .lobby .preview-score .btnx {
+    min-height: 44px;
+    padding-inline: 10px;
+    font-size: 13px;
+    gap: 5px;
+  }
+  .lobby .preview-score p {
+    width: 100%;
+    text-align: center;
+    text-transform: none;
+    font-size: 13px;
   }
   .lobby .preview-score span {
     display: flex;
