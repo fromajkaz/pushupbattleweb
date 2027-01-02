@@ -1,15 +1,39 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, Camera, Check, Copy, Dumbbell, LoaderCircle, Pause,
-  Download, LockKeyhole, Play, RefreshCw, Share2, ShieldCheck, Trophy, Users, VideoOff,
-  Wifi, WifiOff, SwitchCamera,
+  ArrowLeft, Camera, Check, Copy, LoaderCircle, Pause,
+  Download, LockKeyhole, Play, RefreshCw, Share2, VideoOff,
+  ArrowRight, ArrowUpRight, SwitchCamera, TriangleAlert, X, Smartphone, User,
 } from 'lucide-react'
+import './home.css'
+import './lobby.css'
+import './status.css'
+import './result.css'
+import portrait from './artA.webp'
 import type { PoseLandmarker } from '@mediapipe/tasks-vision'
 import { createPoseLandmarker, PushupRepCounter } from './lib/poseCounter'
 import { isSupabaseConfigured, supabase, type BattleChannel, type PlayerState } from './lib/supabase'
 import { clearRepEventsForRoom, enqueueRepEvent, getRepEventsForRoom, removeRepEvent } from './lib/repOutbox'
 
-type View = 'home' | 'join' | 'room' | 'full' | 'matchmaking'
+type View = 'home' | 'join' | 'room' | 'denied' | 'matchmaking'
+type LobbyDenial = 'full' | 'offline' | 'invalid' | 'moved'
+const lobbyDenials = {
+  full: {
+    icon: LockKeyhole, title: 'Lobby is', accent: 'full.',
+    detail: 'Both places are taken. Ask the host for a new invite.',
+  },
+  offline: {
+    icon: User, title: 'Host', accent: 'offline.',
+    detail: 'The host needs to open the lobby before you can join.',
+  },
+  invalid: {
+    icon: TriangleAlert, title: 'Can’t join', accent: 'lobby.',
+    detail: 'Check the lobby code or ask for a new invite.',
+  },
+  moved: {
+    icon: Smartphone, title: 'Device', accent: 'changed.',
+    detail: 'Your place is active on another device. This device no longer controls the match.',
+  },
+}
 type RemotePlayer = PlayerState | null
 type MatchStatus = 'waiting' | 'ready' | 'in_progress' | 'paused' | 'completed'
 type MatchmakingResult = {
@@ -48,6 +72,7 @@ const asMatchmakingResult = (value: unknown): MatchmakingResult | null => {
   return row as MatchmakingResult
 }
 
+const PRIVATE_TARGET = 25
 const DEFAULT_TARGET = 500
 const MIN_TARGET = 5
 const MAX_TARGET = 2000
@@ -123,6 +148,9 @@ export default function App() {
   const [view, setView] = useState<View>(() => initialInviteCode
     ? (savedName.trim() ? 'room' : 'join')
     : initialMatchmakingToken && savedName.trim() ? 'matchmaking' : 'home')
+  const [homeMode, setHomeMode] = useState<'home' | 'private' | 'code' | 'challenge'>(
+    initialChallengeTarget === null ? 'home' : 'challenge',
+  )
   const [playerName, setPlayerName] = useState(savedName)
   const [roomInput, setRoomInput] = useState(initialInviteCode)
   const [lastRoomCode, setLastRoomCode] = useState(getLastStoredRoomCode)
@@ -131,7 +159,7 @@ export default function App() {
   const [matchmakingRetry, setMatchmakingRetry] = useState(0)
   const [matchmakingCancelling, setMatchmakingCancelling] = useState(false)
   const [challengeTarget, setChallengeTarget] = useState<number | null>(initialChallengeTarget)
-  const [targetInput, setTargetInput] = useState(String(initialChallengeTarget ?? DEFAULT_TARGET))
+  const [targetInput, setTargetInput] = useState(String(initialChallengeTarget ?? PRIVATE_TARGET))
   const [matchTarget, setMatchTarget] = useState(DEFAULT_TARGET)
   const [roomCode, setRoomCode] = useState(initialInviteCode && savedName.trim() ? initialInviteCode : '')
   const [hostToken, setHostToken] = useState(initialHostToken)
@@ -149,6 +177,7 @@ export default function App() {
   const [remoteScore, setRemoteScore] = useState(0)
   const [connection, setConnection] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle')
   const [message, setMessage] = useState('')
+  const [denial, setDenial] = useState<LobbyDenial>('invalid')
   const [copied, setCopied] = useState(false)
   const [recoveryCopied, setRecoveryCopied] = useState(false)
   const channelRef = useRef<BattleChannel | null>(null)
@@ -393,6 +422,7 @@ export default function App() {
     setLocalScore(0)
     setRemoteScore(0)
     setChallengeTarget(null)
+    setHomeMode('home')
     setView('room')
     window.history.replaceState({}, '', `${window.location.pathname}?room=${normalized}`)
   }
@@ -436,6 +466,7 @@ export default function App() {
     setMatchmakingToken(token)
     setMatchmakingError('')
     setMessage('')
+    setHomeMode('home')
     setView('matchmaking')
   }
 
@@ -604,11 +635,12 @@ export default function App() {
         return
       }
 
-      const admission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean } | null
+      const admission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean; reason?: string } | null
       if (!admission?.allowed) {
         setRoomAdmitted(false)
         setConnection('error')
-        setView('full')
+        setDenial(admission?.reason === 'room_full' ? 'full' : admission?.reason === 'host_not_found' ? 'offline' : 'invalid')
+        setView('denied')
         return
       }
       reserved = true
@@ -703,11 +735,11 @@ export default function App() {
         if (!error && data === false) {
           setRoomAdmitted(false)
           setConnection('error')
-          setMessage('This lobby is open on another device. This connection no longer controls the match.')
+          setDenial('moved')
           const activeChannel = channelRef.current
           channelRef.current = null
           if (activeChannel) void client.removeChannel(activeChannel)
-          setView('full')
+          setView('denied')
         } else if (!error) {
           await syncMatchRef.current()
           await flushOutboxRef.current()
@@ -810,70 +842,92 @@ export default function App() {
   }
 
   if (view === 'matchmaking') {
+    const error = matchmakingError || (!supabase ? 'Matchmaking is unavailable because Supabase is not configured.' : '')
+    const cancelling = matchmakingCancelling
     return (
-      <main className="page-shell home-shell">
-        <header className="brand-row">
-          <div className="brand-mark"><Dumbbell size={20} /></div>
-          <span>PUSH<span className="brand-light">BATTLE</span></span>
-          <span className="beta-pill">MATCH</span>
-        </header>
-        <section className="matchmaking-card">
-          <div className="matchmaking-loader"><LoaderCircle className="spin" size={28}/></div>
-          <div className="eyebrow"><span className="live-dot"/> RANDOM MATCH · FIRST TO 25</div>
-          <h1>Finding your<br/><span>opponent.</span></h1>
-          <p className="hero-copy">Hey, {displayName}. We're looking for the next available player. Your lobby will open automatically.</p>
-          <div className="matchmaking-target"><span>TARGET PER PLAYER</span><strong>25</strong></div>
-          {(matchmakingError || !supabase) && <p className="inline-message">{matchmakingError || 'Matchmaking is unavailable because Supabase is not configured.'}</p>}
-          {matchmakingError && <button className="secondary-button full-width" onClick={() => { setMatchmakingError(''); setMatchmakingRetry((value) => value + 1) }}>Retry search</button>}
-          <button className="secondary-button full-width matchmaking-cancel" onClick={() => { void cancelRandomMatchmaking() }} disabled={matchmakingCancelling}>
-            {matchmakingCancelling ? 'Cancelling…' : 'Cancel search'}
-          </button>
-        </section>
-        <footer className="footer-note">You can cancel the search at any time.</footer>
+      <main className="pb-frame">
+        <div className="world">
+          <EntryHeader />
+          <section className="status-stage">
+            {cancelling || error ? (
+              <div className="status-icon" aria-hidden="true">
+                {cancelling ? <X size={26} /> : <TriangleAlert size={26} />}
+              </div>
+            ) : <div className="search-pulse" aria-hidden="true" />}
+            <div className="legend">Random match · First to 25</div>
+            <h1 role="status">
+              <span className="word">{cancelling ? 'Cancelling' : error ? 'Search' : 'Finding an'}</span>{' '}
+              <span className="word accent">{cancelling ? 'search…' : error ? 'interrupted.' : 'opponent.'}</span>
+            </h1>
+            {error && !cancelling ? (
+              <p className="problem" role="alert">{error}</p>
+            ) : (
+              <p className="read">
+                {cancelling ? 'Checking whether a match has already been made.'
+                  : 'Your lobby opens automatically when another player is available.'}
+              </p>
+            )}
+            <div className="form">
+              {matchmakingError && !cancelling && (
+                <button className="btnx" onClick={() => {
+                  setMatchmakingError('')
+                  setMatchmakingRetry((value) => value + 1)
+                }}>
+                  Retry search <ArrowRight className="glyph" />
+                </button>
+              )}
+              <button className="cancel-search" onClick={() => void cancelRandomMatchmaking()} disabled={cancelling}>
+                <X className="glyph" /> {cancelling ? 'Cancelling…' : 'Cancel search'}
+              </button>
+            </div>
+          </section>
+          <EntryFooter />
+        </div>
       </main>
     )
   }
 
-  if (view === 'join') {
+  if (view === 'denied') {
+    const { icon: Icon, title, accent, detail } = lobbyDenials[denial]
     return (
-      <main className="page-shell home-shell">
-        <header className="brand-row">
-          <div className="brand-mark"><Dumbbell size={20} /></div>
-          <span>PUSH<span className="brand-light">BATTLE</span></span>
-          <span className="beta-pill">INVITE</span>
-        </header>
-        <section className="setup-card invite-join-card">
-          <div className="eyebrow"><Users size={15}/> YOU'VE BEEN CHALLENGED</div>
-          <h1 className="invite-title">Join the<br/><span>lobby.</span></h1>
-          <p className="hero-copy">Your invite link already includes the lobby code. Add your name to join your opponent.</p>
-          <label className="field-label" htmlFor="invite-player-name">YOUR NAME</label>
-          <input id="invite-player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="e.g. Alex" maxLength={18}/>
-          <div className="invite-code-line">LOBBY CODE <strong>{roomInput || '—'}</strong></div>
-          <button className="primary-button" onClick={() => enterRoom(roomInput, Boolean(hostToken), DEFAULT_TARGET, hostToken || undefined)} disabled={!playerName.trim() || roomInput.trim().length < 4}>
-            {hostToken ? 'Return to your lobby' : 'Join lobby'} <span>→</span>
-          </button>
-          {message && <p className="inline-message">{message}</p>}
-          <button className="text-button" onClick={() => { setView('home'); setRoomCode(''); window.history.replaceState({}, '', window.location.pathname) }}>Start your own match</button>
-        </section>
+      <main className="pb-frame">
+        <div className="world">
+          <EntryHeader />
+          <section className="status-stage">
+            <div className="status-icon" aria-hidden="true"><Icon size={26} /></div>
+            <div className="legend">Lobby access</div>
+            <h1 role="status">
+              <span className="word">{title}</span>{' '}
+              <span className="word accent">{accent}</span>
+            </h1>
+            <p className="read">{detail}</p>
+            <div className="form">
+              <div className="strip"><span>Lobby code</span><b>{roomCode}</b></div>
+              <button className="btnx" onClick={leaveRoom}>
+                Back to home <ArrowRight className="glyph" />
+              </button>
+            </div>
+          </section>
+          <EntryFooter />
+        </div>
       </main>
     )
   }
 
-  if (view === 'full') {
+  if (view === 'room' && !roomAdmitted && connection !== 'error') {
     return (
-      <main className="page-shell home-shell">
-        <header className="brand-row">
-          <div className="brand-mark"><Dumbbell size={20} /></div>
-          <span>PUSH<span className="brand-light">BATTLE</span></span>
-          <span className="beta-pill">ROOM FULL</span>
-        </header>
-        <section className="setup-card invite-join-card">
-          <div className="eyebrow"><Users size={15}/> PRIVATE MATCH</div>
-          <h1 className="invite-title">Lobby is<br/><span>full.</span></h1>
-          <p className="hero-copy">{message || 'This lobby already has two players. Ask the host for a new invite after the current match ends.'}</p>
-          <div className="invite-code-line">LOBBY CODE <strong>{roomCode}</strong></div>
-          <button className="primary-button" onClick={leaveRoom}>Back to home <span>→</span></button>
-        </section>
+      <main className="pb-frame">
+        <div className="world">
+          <EntryHeader />
+          <section className="status-stage">
+            <div className="search-pulse" aria-hidden="true" />
+            <div className="legend">Lobby {roomCode}</div>
+            <h1 role="status"><span className="word">Opening</span> <span className="word accent">lobby…</span></h1>
+            <p className="read">Checking your place and loading the match.</p>
+            <button className="bare" onClick={leaveRoom}><ArrowLeft className="glyph" /> Back to home</button>
+          </section>
+          <EntryFooter />
+        </div>
       </main>
     )
   }
@@ -907,7 +961,6 @@ export default function App() {
         onStart={() => { void runMatchAction('start') }}
         onPause={() => { void runMatchAction('pause') }}
         onResume={() => { void runMatchAction('resume') }}
-        onDemoRep={() => { void recordLocalRep() }}
         onScore={(score) => { if (score > localScoreRef.current) void recordLocalRep() }}
         onReset={() => { void createNewMatch() }}
         staleOutboxCount={staleOutboxCount}
@@ -916,70 +969,167 @@ export default function App() {
     )
   }
 
+  const invite = view === 'join'
+  const recovery = invite && Boolean(hostToken || guestToken)
+  const home = !invite && homeMode === 'home'
+  const byCode = homeMode === 'code'
+  const challenge = homeMode === 'challenge' && challengeTarget !== null
+  const hasName = Boolean(playerName.trim())
+  const target = Number(targetInput)
+  const validTarget = Number.isFinite(target) && target >= MIN_TARGET && target <= MAX_TARGET
+  const title = invite ? (recovery ? ['Welcome', 'back.'] : ['Join the', 'lobby.'])
+    : home ? ['Push', 'Battle'] : byCode ? ['Join by', 'code.']
+    : challenge ? ['Take the', 'challenge.'] : ['Private', 'lobby.']
+
+  const showMode = (mode: typeof homeMode) => {
+    setMessage('')
+    if (invite) {
+      setView('home')
+      setRoomInput('')
+      setHostToken('')
+      setGuestToken('')
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+    if (mode === 'home' && challengeTarget !== null) {
+      setChallengeTarget(null)
+      setTargetInput(String(PRIVATE_TARGET))
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+    if (mode === 'private') setTargetInput(String(PRIVATE_TARGET))
+    setHomeMode(mode)
+  }
+
   return (
-    <main className="page-shell home-shell">
-      <header className="brand-row">
-        <div className="brand-mark"><Dumbbell size={20} /></div>
-        <span>PUSH<span className="brand-light">BATTLE</span></span>
-        <span className="beta-pill">BETA</span>
-      </header>
-      <section className="hero-block">
-        <div className="eyebrow"><span className="live-dot" /> THE LIVE PUSH-UP BATTLE</div>
-        <h1>Push harder.<br/><span>Come out on top.</span></h1>
-        <p className="hero-copy">Challenge a friend or match with someone new. Your camera counts every rep while your scores update live.</p>
-      </section>
-      <section className="setup-card">
-        {challengeTarget !== null && <div className="challenge-response-card">
-          <div className="eyebrow"><Trophy size={15}/> YOU'VE BEEN CHALLENGED</div>
-          <strong>Target: {challengeTarget} reps</strong>
-          <p>Create a private lobby and send the link back to your challenger.</p>
-        </div>}
-        <div className="card-heading"><Users size={18}/><span>{challengeTarget !== null ? 'Answer the challenge' : 'Choose how to play'}</span></div>
-        <label className="field-label" htmlFor="player-name">YOUR NAME</label>
-        <input id="player-name" className="text-input" value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="e.g. Alex" maxLength={18}/>
-        {challengeTarget === null && <div className="random-match-card">
-          <div className="random-match-heading"><span className="live-dot"/><span>RANDOM OPPONENT</span></div>
-          <strong>First to 25 reps</strong>
-          <p>Get paired with the next available player.</p>
-          <button className="primary-button" onClick={startRandomMatchmaking} disabled={!playerName.trim()}>
-            Find an opponent <span>→</span>
-          </button>
-        </div>}
-        {challengeTarget === null && <div className="or-divider"><span/>OR CREATE A PRIVATE LOBBY<span/></div>}
-        <label className="field-label" htmlFor="target-count">TARGET PER PLAYER</label>
-        <div className="target-presets">
-          {[25, 50, 100, 200, 500].map((value) => (
-            <button key={value} type="button" className={`target-chip ${Number(targetInput) === value ? 'selected' : ''}`} onClick={() => setTargetInput(String(value))}>{value}</button>
-          ))}
-        </div>
-        <input id="target-count" className="text-input target-input" type="number" inputMode="numeric" min={MIN_TARGET} max={MAX_TARGET} value={targetInput} onChange={(e) => setTargetInput(e.target.value)} placeholder="Custom target"/>
-        <p className="muted-small">Choose from {MIN_TARGET} to {MAX_TARGET} reps. Your friend will get the same target.</p>
-        <button className="primary-button" onClick={() => enterRoom(makeRoomCode(), true, Number(targetInput) || DEFAULT_TARGET)} disabled={!playerName.trim() || !Number.isFinite(Number(targetInput)) || Number(targetInput) < MIN_TARGET || Number(targetInput) > MAX_TARGET}>
-          {challengeTarget !== null ? 'Answer challenge' : 'Create private lobby'} <span>→</span>
-        </button>
-        <div className="or-divider"><span/>OR JOIN WITH A CODE<span/></div>
-        <label className="field-label" htmlFor="room-code">FRIEND'S LOBBY CODE</label>
-        <div className="join-row">
-          <input id="room-code" className="text-input code-input" value={roomInput} onChange={(e) => setRoomInput(e.target.value.toUpperCase().slice(0, 8))} placeholder="ABC123" maxLength={8}/>
-          <button className="secondary-button" onClick={enterRoomByCode} disabled={!playerName.trim() || roomInput.trim().length < 4}>Join</button>
-        </div>
-        {lastRoomCode && challengeTarget === null && <div className="last-room-card friend-last-room-card">
-          <div className="last-room-info">
-            <span className="last-room-label">LAST LOBBY</span>
-            <strong>{lastRoomCode}</strong>
+    <main className="pb-frame">
+      <div className="world entry" key={homeMode}>
+        <EntryHeader />
+        <section className="intro">
+          <div className={home ? 'deck home' : 'deck'}>
+            <div className={home ? 'coverArt homeCover' : 'coverArt'} aria-hidden="true" />
+            {!home && !invite && (
+              <button className="bare backlink" onClick={() => showMode(challengeTarget === null ? 'home' : 'challenge')}>
+                <ArrowLeft className="glyph" />{byCode && challengeTarget !== null ? 'Back to challenge' : 'Back to home'}
+              </button>
+            )}
+            <div className="legend">
+              {invite ? (recovery ? 'Private recovery link' : 'Personal invite')
+                : home ? '1 on 1 / Push-up duel' : challenge ? 'You’ve been challenged' : 'Play a friend'}
+            </div>
+            <h1 className={home ? 'main-heading mast' : 'main-heading'}>
+              <span className="word">{title[0]}</span> <span className="word accent">{title[1]}</span>
+            </h1>
+            <p className="read">
+              {invite ? (recovery ? 'Use your personal link to reclaim your place.' : 'Your invite includes the lobby code. Add your name to join.')
+                : home ? 'First to 25 push-ups wins.' : byCode ? 'Enter the code your friend sent you.'
+                : challenge ? `The challenge is ${challengeTarget} push-ups. Send your new invite back to the challenger.`
+                : 'Set the same goal for both players.'}
+            </p>
+            <div className="form">
+              {message && <div className="problem" role="alert">{message}</div>}
+              {invite && <div className="strip"><span>Lobby code</span><b>{roomInput}</b></div>}
+              <label className="namefield">
+                <span className="micro">Your name</span>
+                <input id="player-name" value={playerName} onChange={(e) => setPlayerName(e.target.value)}
+                  placeholder="Enter your name" autoComplete="off" maxLength={18} />
+              </label>
+              {invite ? (
+                <>
+                  <button className="btnx" disabled={!hasName || roomInput.length < 4}
+                    onClick={() => enterRoom(roomInput, Boolean(hostToken), DEFAULT_TARGET, hostToken || undefined)}>
+                    {recovery ? 'Return to lobby' : 'Join lobby'} <ArrowRight className="glyph" />
+                  </button>
+                  <button className="bare" onClick={() => showMode('home')}>Start your own match</button>
+                </>
+              ) : home ? (
+                <>
+                  <button className="btnx" onClick={startRandomMatchmaking} disabled={!hasName}>
+                    Find an opponent <ArrowRight className="glyph" />
+                  </button>
+                  <div className="duo home-nav">
+                    <button className="bare" onClick={() => showMode('private')}>Create lobby <ArrowUpRight className="glyph" /></button>
+                    <button className="bare" onClick={() => showMode('code')}>Join by code <ArrowUpRight className="glyph" /></button>
+                  </div>
+                </>
+              ) : byCode ? (
+                <>
+                  <div className="code-field">
+                    <label className="micro" htmlFor="room-code">Friend’s lobby code</label>
+                    <span className="code-line">
+                      <input id="room-code" value={roomInput} placeholder="ABC123" maxLength={8} autoComplete="off"
+                        onChange={(e) => setRoomInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8))} />
+                      <button className="btnx" onClick={enterRoomByCode} disabled={!hasName || roomInput.length < 4}>
+                        Join <ArrowRight className="glyph" />
+                      </button>
+                    </span>
+                  </div>
+                  {lastRoomCode && challengeTarget === null && (
+                    <div className="strip foot">
+                      <span>Last lobby &nbsp; <b>{lastRoomCode}</b></span>
+                      <button className="bare" onClick={returnToLastRoom} disabled={!hasName}>
+                        Return <ArrowRight className="glyph" />
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <label>
+                    <span className="micro">Target per player · {MIN_TARGET}–{MAX_TARGET}</span>
+                    <input id="target-count" type="number" inputMode="numeric" min={MIN_TARGET} max={MAX_TARGET}
+                      value={targetInput} onChange={(e) => setTargetInput(e.target.value)} />
+                  </label>
+                  <div className="target-list">
+                    {[25, 50, 100, 200, 500].map((value) => (
+                      <button key={value} aria-pressed={target === value} onClick={() => setTargetInput(String(value))}>
+                        {value}
+                      </button>
+                    ))}
+                  </div>
+                  <button className="btnx" disabled={!hasName || !validTarget}
+                    onClick={() => enterRoom(makeRoomCode(), true, target)}>
+                    {challenge ? 'Answer challenge' : 'Create private lobby'} <ArrowRight className="glyph" />
+                  </button>
+                  <button className="bare" onClick={() => showMode('code')}>Join by code <ArrowUpRight className="glyph" /></button>
+                </>
+              )}
+              {!isSupabaseConfigured && <div className="problem">Connect Supabase to play across devices.</div>}
+            </div>
           </div>
-          <button className="secondary-button" onClick={returnToLastRoom} disabled={!playerName.trim()}>Return</button>
-        </div>}
-        {message && <p className="inline-message">{message}</p>}
-      </section>
-      <div className="feature-row">
-        <div><Camera size={17}/><span>Camera-powered reps</span></div>
-        <div><Wifi size={17}/><span>Live scores</span></div>
-        <div><LockKeyhole size={17}/><span>Video stays private</span></div>
+        </section>
+        <EntryFooter />
       </div>
-      {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Connect Supabase once to play across devices. Setup instructions are in the README.</span></div>}
-      <footer className="footer-note">Place your phone to the side so the camera can see your shoulder, elbow, and wrist.</footer>
     </main>
+  )
+}
+
+function EntryHeader() {
+  return (
+    <header className="bar">
+      <BattleBrand />
+      <span className="note"><LockKeyhole className="glyph" />Video stays private</span>
+    </header>
+  )
+}
+
+function EntryFooter() {
+  return (
+    <footer className="tail">
+      <span className="note"><Camera className="glyph" />Your camera counts each rep</span>
+      <span className="long">Live scores &nbsp; / &nbsp; No account needed</span>
+    </footer>
+  )
+}
+
+const brandPath = "M0 30 14 2h15l-7 13h8L37 2h11L34 30H19l6-11h-7l-6 11Z"
+
+function BattleBrand() {
+  return (
+    <span className="brand">
+      <svg className="symbol" viewBox="0 0 48 32" fill="currentColor" aria-hidden="true">
+        <path d={brandPath} />
+      </svg>
+      PUSH BATTLE
+    </span>
   )
 }
 
@@ -1010,7 +1160,6 @@ type BattleRoomProps = {
   onStart: () => void
   onPause: () => void
   onResume: () => void
-  onDemoRep: () => void
   onScore: (score: number) => void
   onReset: () => void
   staleOutboxCount: number
@@ -1041,105 +1190,64 @@ async function createResultCardFile(data: ResultCardData): Promise<File> {
   const context = canvas.getContext('2d')
   if (!context) throw new Error('Could not prepare the result image.')
 
-  const roundedRect = (x: number, y: number, width: number, height: number, radius: number) => {
-    context.beginPath()
-    context.moveTo(x + radius, y)
-    context.arcTo(x + width, y, x + width, y + height, radius)
-    context.arcTo(x + width, y + height, x, y + height, radius)
-    context.arcTo(x, y + height, x, y, radius)
-    context.arcTo(x, y, x + width, y, radius)
-    context.closePath()
-  }
+  const photo = new Image()
+  photo.src = portrait
+  await Promise.all([
+    photo.decode(),
+    document.fonts.load('400 170px PBAnton'),
+    document.fonts.load('800 52px PBText'),
+    document.fonts.load('italic 900 56px PBText'),
+  ])
 
-  const background = context.createLinearGradient(0, 0, 1080, 1920)
-  background.addColorStop(0, '#171a1d')
-  background.addColorStop(1, '#101113')
-  context.fillStyle = background
-  context.fillRect(0, 0, 1080, 1920)
-
-  roundedRect(56, 64, 968, 1792, 46)
-  context.fillStyle = '#1b1e22'
-  context.fill()
-  context.strokeStyle = '#30343a'
-  context.lineWidth = 2
-  context.stroke()
-  roundedRect(56, 64, 968, 14, 8)
-  context.fillStyle = '#c9f36a'
-  context.fill()
-
+  const ink = '#f5f5ef'
+  const lime = '#caff30'
+  context.fillStyle = '#050505'
+  context.fillRect(0, 0, canvas.width, canvas.height)
+  context.globalAlpha = 0.38
+  const side = canvas.height
+  context.drawImage(photo, (canvas.width - side) / 2, 0, side, side)
+  context.globalAlpha = 1
   context.textAlign = 'center'
-  context.fillStyle = '#c9f36a'
-  context.font = "700 30px 'Space Grotesk', sans-serif"
-  context.fillText('PUSH BATTLE', 540, 184)
-  context.fillStyle = '#a8ad9a'
-  context.font = "800 22px 'DM Sans', sans-serif"
-  context.letterSpacing = '4px'
-  context.fillText('MATCH COMPLETE', 540, 284)
-  context.letterSpacing = '0px'
+  context.textBaseline = 'middle'
 
-  context.fillStyle = '#f5f5f4'
-  context.font = "700 48px 'Space Grotesk', sans-serif"
-  context.fillText(data.outcome.toUpperCase(), 540, 400, 850)
-
-  const drawPlayerCard = (x: number, playerName: string, score: number, accent: string) => {
-    roundedRect(x, 512, 422, 548, 28)
-    context.fillStyle = '#22252a'
-    context.fill()
-    context.strokeStyle = '#34383e'
-    context.lineWidth = 2
-    context.stroke()
-    context.fillStyle = accent
-    context.beginPath()
-    context.arc(x + 211, 622, 50, 0, Math.PI * 2)
-    context.fill()
-    context.fillStyle = '#151719'
-    context.font = "700 36px 'Space Grotesk', sans-serif"
-    context.fillText(playerName.slice(0, 1).toUpperCase(), x + 211, 634)
-    context.fillStyle = '#d1d4d7'
-    context.font = "600 30px 'DM Sans', sans-serif"
-    context.fillText(playerName, x + 211, 730, 360)
-    context.fillStyle = '#f5f5f4'
-    context.font = "700 132px 'Space Grotesk', sans-serif"
-    context.fillText(String(score), x + 211, 900)
-    context.fillStyle = '#8d949a'
-    context.font = "700 20px 'DM Sans', sans-serif"
-    context.fillText('REPS', x + 211, 948)
-    roundedRect(x + 52, 992, 318, 12, 6)
-    context.fillStyle = '#373b40'
-    context.fill()
-    roundedRect(x + 52, 992, Math.max(12, 318 * Math.min(1, score / data.target)), 12, 6)
-    context.fillStyle = accent
-    context.fill()
+  const text = (value: string, x: number, y: number, font: string, color = ink, maxWidth = 940) => {
+    context.font = font
+    context.fillStyle = color
+    context.fillText(value, x, y, maxWidth)
   }
 
-  drawPlayerCard(108, data.playerName, data.playerScore, '#c9f36a')
-  drawPlayerCard(550, data.opponentName, data.opponentScore, '#78a9e9')
-  context.fillStyle = '#7c828a'
-  context.font = "800 26px 'Space Grotesk', sans-serif"
-  context.fillText('VS', 540, 792)
-  context.fillStyle = '#a4a8ad'
-  context.font = "600 24px 'DM Sans', sans-serif"
-  context.fillText(`TARGET: ${data.target} PER PLAYER`, 540, 1128)
+  context.save()
+  context.translate(272, 98)
+  context.transform(1, 0, -0.105, 1, 0, 0)
+  context.scale(3, 3)
+  context.fillStyle = lime
+  context.fill(new Path2D(brandPath))
+  context.restore()
+  text('PUSH BATTLE', 632, 148, 'italic 900 56px PBText')
+  text(`MATCH COMPLETE · FIRST TO ${data.target}`, 540, 450, '700 38px PBText', lime)
+  const title = data.outcome.toUpperCase()
+  context.font = '400 170px PBAnton'
+  const titleSize = Math.min(170, 920 * 170 / context.measureText(title).width)
+  text(title, 540, 640, `400 ${titleSize}px PBAnton`)
 
-  roundedRect(108, 1216, 864, 390, 30)
-  context.fillStyle = '#20271a'
-  context.fill()
-  context.strokeStyle = '#3a4b28'
-  context.stroke()
-  context.fillStyle = '#c9f36a'
-  context.font = "700 46px 'Space Grotesk', sans-serif"
-  context.fillText('CAN YOU BEAT', 540, 1358)
-  context.fillText('THIS SCORE?', 540, 1422)
-  context.fillStyle = '#c4c7cb'
-  context.font = "600 27px 'DM Sans', sans-serif"
-  context.fillText('Start your own battle', 540, 1510)
-  context.fillStyle = '#a7b493'
-  context.font = "700 24px 'DM Sans', sans-serif"
-  context.fillText(data.appUrl, 540, 1560, 790)
-
-  context.fillStyle = '#727980'
-  context.font = "600 20px 'DM Sans', sans-serif"
-  context.fillText('CAMERA COUNTS · VIDEO STAYS ON YOUR DEVICE', 540, 1740, 840)
+  const player = (name: string, score: number, left: boolean) => {
+    const x = left ? 272 : 808
+    const color = left ? lime : ink
+    const start = left ? 68 : 604
+    const progress = 408 * Math.min(1, score / data.target)
+    text(name, x, 830, '750 50px PBText', ink, 408)
+    text(String(score), x, 1010, '400 190px PBAnton', color, 408)
+    context.fillStyle = '#474747'
+    context.fillRect(start, 1150, 408, 11)
+    context.fillStyle = color
+    context.fillRect(left ? start : start + 408 - progress, 1150, progress, 11)
+    text('REPS', x, 1220, '700 36px PBText', '#d2d2ce')
+  }
+  player(data.playerName, data.playerScore, true)
+  player(data.opponentName, data.opponentScore, false)
+  text('VS', 540, 1010, 'italic 700 48px PBText', '#d2d2ce')
+  text('Can you beat this score?', 540, 1540, '800 64px PBText')
+  text(data.appUrl, 540, 1800, '600 40px PBText')
 
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
   if (!blob) throw new Error('Could not save the result card.')
@@ -1150,14 +1258,13 @@ function BattleRoom(props: BattleRoomProps) {
   const {
     roomCode, recoveryUrl, isHost, name, remote, remoteName, localReady, remoteReady, started, isLive, matchStatus,
     localScore, remoteScore, target, connection, copied, recoveryCopied, onCopy, onCopyRecovery, onBack, onReady,
-    onStart, onPause, onResume, onDemoRep, onScore, onReset, staleOutboxCount, onClearStaleOutbox,
+    onStart, onPause, onResume, onScore, onReset, staleOutboxCount, onClearStaleOutbox,
   } = props
   const [cameraActive, setCameraActive] = useState(false)
   const [cameraBusy, setCameraBusy] = useState(false)
   const [cameraError, setCameraError] = useState('')
   const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('environment')
   const [mirrorFrontCamera, setMirrorFrontCamera] = useState(false)
-  const [cameraAspectRatio, setCameraAspectRatio] = useState('4 / 3')
   const [activeDurationMs, setActiveDurationMs] = useState(0)
   const [timerActive, setTimerActive] = useState(false)
   const [poseStatus, setPoseStatus] = useState('Camera is off')
@@ -1249,11 +1356,12 @@ function BattleRoom(props: BattleRoomProps) {
       if (!videoRef.current) throw new Error('Video stream not found.')
       videoRef.current.srcObject = stream
       await videoRef.current.play()
-      if (videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
-        setCameraAspectRatio(`${videoRef.current.videoWidth} / ${videoRef.current.videoHeight}`)
-      }
       setPoseStatus('Loading pose detection…')
       const landmarker = await createPoseLandmarker()
+      if (!videoRef.current || streamRef.current !== stream) {
+        landmarker.close()
+        return
+      }
       landmarkerRef.current = landmarker
       counterRef.current.reset(scoreRef.current)
       lastVideoTimeRef.current = -1
@@ -1348,12 +1456,14 @@ function BattleRoom(props: BattleRoomProps) {
       : remoteWon
         ? `${opponentName} wins`
         : 'Match complete'
+  const resultTitle = localWon && !remoteWon ? 'You win' : resultOutcome
   const challengeUrl = `${window.location.origin}${window.location.pathname}?challenge=1&target=${target}`
   const resultCaption = `${name} ${localScore} — ${remoteScore} ${opponentName}. Can you beat this score? Take the challenge: ${challengeUrl}`
 
   useEffect(() => {
-    if (matchStatus !== 'completed') setResultActionMessage('')
-  }, [matchStatus])
+    if (matchStatus === 'completed') stopCamera()
+    else setResultActionMessage('')
+  }, [matchStatus, stopCamera])
 
   const getResultCardFile = () => createResultCardFile({
     playerName: name,
@@ -1361,7 +1471,7 @@ function BattleRoom(props: BattleRoomProps) {
     playerScore: localScore,
     opponentScore: remoteScore,
     target,
-    outcome: resultOutcome,
+    outcome: resultTitle,
     appUrl: window.location.host,
   })
 
@@ -1428,148 +1538,186 @@ function BattleRoom(props: BattleRoomProps) {
     }
   }
 
+  const connected = connection === 'connected'
+  const lobbyStatus = !connected ? (connection === 'connecting' ? 'Connecting…' : 'Connection lost')
+    : !remote ? 'Waiting for a friend' : bothReady ? 'Both ready'
+    : localReady ? 'Waiting for opponent' : 'Get ready'
+  const guidance = !cameraActive && !localReady ? 'Turn on your camera to mark yourself ready.'
+    : !isHost ? 'The host starts the match when both players are ready.'
+    : !remote ? 'Send the invite link to your friend.'
+    : bothReady ? 'Both players are ready. You can start the match.'
+    : 'Both players need to be ready to start.'
+
   return (
-    <main className="page-shell room-shell">
-      <header className="room-topbar">
-        <button className="icon-button" onClick={onBack} aria-label="Back"><ArrowLeft size={19}/></button>
-        <div className="room-brand"><span className="brand-mark small"><Dumbbell size={15}/></span><span>PUSH BATTLE</span></div>
-        <div className={`connection-pill ${connection}`}><span className="status-dot"/>{connection === 'connected' ? 'LIVE' : connection === 'connecting' ? 'CONNECTING' : connection === 'error' ? 'ERROR' : 'OFFLINE'}</div>
-      </header>
-      <section className="room-code-card">
-        <div>
-          <div className="eyebrow">BATTLE LOBBY</div>
-          <div className="room-code">{roomCode}</div>
-          <div className="muted-small">{connection === 'connected' ? 'Share the link or code with a friend' : 'Connecting and reserving your spot…'}</div>
-        </div>
-        <div className="room-link-actions">
-          <button className="copy-button" onClick={onCopy} disabled={connection !== 'connected'}>{copied ? <Check size={17}/> : <Copy size={17}/>} {copied ? 'Copied' : connection === 'connected' ? 'Invite a friend' : 'Connecting…'}</button>
-          <button className="copy-button recovery-copy-button" onClick={onCopyRecovery} disabled={connection !== 'connected' || !recoveryUrl}>{recoveryCopied ? <Check size={17}/> : <RefreshCw size={17}/>} {recoveryCopied ? 'Link ready' : 'Move to another device'}</button>
-        </div>
-      </section>
-      <p className="muted-small host-recovery-note">“Invite a friend” is the shared opponent link. “Move to another device” is your personal recovery link. Keep it private.</p>
-      <section className="scoreboard">
-        <div className="score-player">
-          <div className="player-avatar self-avatar">{name.slice(0, 1).toUpperCase()}</div>
-          <div className="player-name">{name} <span className="you-label">YOU</span></div>
-          <div className="player-score">{localScore}<small> / {target}</small></div>
-          <div className="score-bar"><span style={{ width: `${Math.min(100, localScore / target * 100)}%` }}/></div>
-          <div className="player-caption">{localWon ? 'TARGET REACHED' : localReady ? 'READY' : 'YOUR SCORE'}</div>
-        </div>
-        <div className="versus">VS</div>
-        <div className="score-player">
-          <div className="player-avatar opponent-avatar">{remote?.name?.slice(0, 1).toUpperCase() || '?'}</div>
-          <div className="player-name">{remote?.name || remoteName || 'Waiting for opponent'}</div>
-          <div className="player-score">{remoteScore}<small> / {target}</small></div>
-          <div className="score-bar opponent-bar"><span style={{ width: `${Math.min(100, remoteScore / target * 100)}%` }}/></div>
-          <div className="player-caption">{remoteWon ? 'TARGET REACHED' : remote ? remoteReady ? 'READY' : 'CONNECTED' : 'NOT IN LOBBY'}</div>
-        </div>
-      </section>
-      {matchStatus === 'completed' && <section className="result-share-section" aria-label="Match result card">
-        <div className="result-share-card">
-          <div className="result-card-kicker"><Trophy size={15}/> MATCH COMPLETE</div>
-          <h2>{resultOutcome}</h2>
-          <div className="result-share-score">
-            <div className="result-share-player self-result">
-              <span>{name}</span>
-              <strong>{localScore}</strong>
-              <small>reps</small>
+    <main className="pb-frame lobby">
+      <div className="world">
+        <header className="bar">
+          <button className="bare leave" onClick={onBack}><ArrowLeft size={16}/> Leave lobby</button>
+          <BattleBrand />
+          <span className={connected ? 'online' : 'online disconnected'} role="status">
+            {connected ? 'Connected' : connection === 'connecting' ? 'Connecting' : 'Offline'}
+          </span>
+        </header>
+        <div className="room">
+          {props.message && <div className="problem" role="status">{props.message}</div>}
+          {connection === 'error' && !props.message && <div className="problem" role="alert">Couldn’t connect to the lobby. Check your internet connection.</div>}
+          {staleOutboxCount > 0 && (
+            <div className="problem">
+              This lobby has {staleOutboxCount} reps from a previous round.
+              <button className="bare" onClick={onClearStaleOutbox}>Clear queue</button>
             </div>
-            <div className="result-share-versus">VS</div>
-            <div className="result-share-player opponent-result">
-              <span>{opponentName}</span>
-              <strong>{remoteScore}</strong>
-              <small>reps</small>
-            </div>
-          </div>
-          <div className="result-share-target">TARGET: {target} PER PLAYER</div>
-          <div className="result-share-cta">Can you beat this score?</div>
-          <div className="result-share-url">{window.location.host}</div>
-        </div>
-        <div className="result-action-row">
-          <button className="primary-button" onClick={() => void shareResultCard()} disabled={resultActionBusy}>
-            {resultActionBusy ? <><LoaderCircle className="spin" size={17}/> Preparing…</> : <><Share2 size={17}/> Share result</>}
-          </button>
-          <button className="secondary-button" onClick={() => void downloadResultCard()} disabled={resultActionBusy} aria-label="Download result card">
-            <Download size={17}/><span>Download</span>
-          </button>
-        </div>
-        <p className="muted-small centered">Share the card straight from your phone, or download it and add it to your post.</p>
-        {resultActionMessage && <p className="result-action-message" role="status">{resultActionMessage}</p>}
-      </section>}
-      {started && (
-        <section className="workout-timer-card">
-          <div>
-            <div className="eyebrow">ACTIVE WORKOUT TIME · AUTO-PAUSE</div>
-            <div className="workout-timer-value">{formatDuration(activeDurationMs)}</div>
-          </div>
-          <span className={`timer-state ${timerActive ? 'active' : ''}`}>{timerActive ? '● ACTIVE' : activeDurationMs > 0 ? 'PAUSED' : 'WAITING'}</span>
-        </section>
-      )}
-      <section className="camera-card">
-        <div className="camera-heading">
-          <div><span className="eyebrow">YOUR CAMERA</span><div className="camera-status">{cameraActive ? 'Pose detection is on' : 'Place your phone to the side'}</div></div>
-          <div className="camera-indicator">{cameraActive ? <span className="live-dot"/> : <Camera size={17}/>}</div>
-        </div>
-        <div className="camera-switch-row">
-          <button className={`camera-mode-button ${cameraFacing === 'environment' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'environment') { if (cameraActive) void switchCamera(); else setCameraFacing('environment') } }}>Rear</button>
-          <button className={`camera-mode-button ${cameraFacing === 'user' ? 'selected' : ''}`} onClick={() => { if (cameraFacing !== 'user') { if (cameraActive) void switchCamera(); else setCameraFacing('user') } }}>Front</button>
-          <button className="camera-cycle-button" onClick={() => void switchCamera()} disabled={cameraBusy} aria-label="Switch camera"><SwitchCamera size={16}/></button>
-        </div>
-        {cameraFacing === 'user' && <button type="button" className="mirror-toggle" onClick={() => setMirrorFrontCamera((value) => !value)}>{mirrorFrontCamera ? 'Mirror on' : 'Mirror off'}</button>}
-        <div className="video-frame" style={{ aspectRatio: cameraAspectRatio }}>
-          <video ref={videoRef} className={`camera-video ${cameraActive ? 'active' : ''} ${cameraFacing === 'user' ? 'front-camera' : ''} ${cameraFacing === 'user' && mirrorFrontCamera ? 'mirrored' : ''}`} playsInline muted />
-          {!cameraActive && <div className="video-placeholder"><Camera size={35}/><span>Your camera preview will appear here</span></div>}
-          {cameraActive && <div className="camera-overlay"><span>{counterPhase === 'down' ? 'DOWN' : counterPhase === 'up' ? 'UP' : 'FINDING POSE'}</span>{angle !== null && <span>{Math.round(angle)}°</span>}</div>}
-        </div>
-        <p className="pose-status">{poseStatus}</p>
-        <p className="camera-placement-note">If your phone is flat with the screen facing up, the front camera points at the ceiling. Use the rear camera or angle your phone toward you to film from the side.</p>
-        {cameraError && <div className="error-box">{cameraError}</div>}
-        {!cameraActive ? (
-          <button className="primary-button" onClick={() => void startCamera()} disabled={cameraBusy}>
-            {cameraBusy ? <><LoaderCircle className="spin" size={18}/> Starting…</> : <><Camera size={18}/> Turn on camera</>}
-          </button>
-        ) : (
-          <button className="secondary-button full-width" onClick={stopCamera}><VideoOff size={17}/> Turn off camera</button>
-        )}
-      </section>
-      {!started ? (
-        <section className="ready-card">
-          <div className="ready-status-row"><div className={`ready-check ${localReady ? 'done' : ''}`}>{localReady && <Check size={15}/>}</div><span>You're ready</span><strong>{localReady ? 'YES' : 'NO'}</strong></div>
-          <div className="ready-status-row"><div className={`ready-check ${remoteReady ? 'done' : ''}`}>{remoteReady && <Check size={15}/>}</div><span>{remote?.name || 'Your opponent'}</span><strong>{remoteReady ? 'YES' : remote ? 'NO' : 'WAITING'}</strong></div>
-          <button className={localReady ? 'secondary-button full-width' : 'primary-button'} onClick={onReady} disabled={!cameraActive}>
-            {localReady ? 'Undo ready' : "I'm ready"}
-          </button>
-          {isHost && <button className="start-button" onClick={onStart} disabled={!bothReady}><Play size={18} fill="currentColor"/> START THE MATCH</button>}
-          {!isHost && <p className="muted-small centered">The host will start the match when both players are ready.</p>}
-        </section>
-      ) : (
-        <section className="battle-actions">
-          {matchStatus === 'completed' || localWon || remoteWon ? (
-            <div className="winner-banner"><Trophy size={25}/><strong>{localWon && remoteWon ? 'BOTH HIT THE TARGET!' : localWon ? 'YOU WIN!' : `${remote?.name || 'OPPONENT'} WINS!`}</strong><span>Final score: {localScore} — {remoteScore}</span></div>
-          ) : matchStatus === 'paused' ? (
-            <div className="paused-banner"><Pause size={16}/> MATCH PAUSED</div>
-          ) : (
-            <div className="live-banner"><span className="live-dot"/> MATCH LIVE <span className="live-total">{total} / {target * 2} total</span></div>
           )}
-          <div className="action-row">
-            {isLive && <button className="secondary-button" onClick={onDemoRep} title="Test counter without the camera">+1 test</button>}
-            {isLive && <button className="secondary-button" onClick={onPause}><Pause size={16}/> Pause</button>}
-            {matchStatus === 'paused' && isHost && <button className="primary-button" onClick={onResume} disabled={!remote || connection !== 'connected'}><Play size={16} fill="currentColor"/> Resume</button>}
-            {matchStatus === 'paused' && !isHost && <span className="muted-small centered">The host can resume the match.</span>}
-            {matchStatus === 'completed' && isHost && <button className="secondary-button" onClick={onReset} disabled={connection !== 'connected'}><RefreshCw size={16}/> New round</button>}
-            {matchStatus === 'completed' && !isHost && <span className="muted-small centered">Waiting for the host to start a new round.</span>}
-          </div>
-          {isLive && <p className="muted-small centered">The +1 button is for connection checks only, not for official scores.</p>}
-        </section>
-      )}
-      {staleOutboxCount > 0 && <div className="inline-message">This lobby has {staleOutboxCount} reps from a previous round. <button className="text-button inline-clear-button" onClick={onClearStaleOutbox}>Clear queue</button></div>}
-      {!isSupabaseConfigured && <div className="setup-note"><WifiOff size={16}/><span>Realtime isn't connected yet. Add the Supabase URL and publishable key to .env, then restart the project.</span></div>}
-      {connection === 'error' && <div className="error-box">Couldn't connect to the lobby. Check your Supabase settings and internet connection.</div>}
-      <section className="privacy-note"><ShieldCheck size={17}/><span>Reps are counted on your device. Your video is never sent to your opponent.</span></section>
-      {props.message && <div className="inline-message">{props.message}</div>}
-      <footer className="safety-note">This is an experimental rep counter. Check your form, take breaks, and stop if you feel pain or dizziness.</footer>
-      <button className="text-button" onClick={() => setShowSkeletonInfo(!showSkeletonInfo)}>{showSkeletonInfo ? 'Hide setup tips' : 'How should I position my phone?'}</button>
-      {showSkeletonInfo && <div className="hint-box">Place your phone on a stable surface beside you. Keep your shoulder, elbow, and wrist in view throughout the movement. Stay fully in frame. A rep counts after you lower all the way down and return steadily to the top position.</div>}
+          {matchStatus === 'completed' ? (
+            <section className="finish" aria-label="Match result">
+              <div className="legend">Match complete · First to {target}</div>
+              <h1 className={resultTitle.length > 13 ? 'long-result' : ''}>{resultTitle}</h1>
+              <div className={target > 99 ? 'players large' : 'players'}>
+                <div className="side">
+                  <span className="who">{name}</span>
+                  <span className="score">{localScore}</span>
+                  <div className="rule"><span style={{ width: `${localScore / target * 100}%` }} /></div>
+                  <span className="micro">Reps</span>
+                </div>
+                <span className="versus">VS</span>
+                <div className="side">
+                  <span className="who">{opponentName}</span>
+                  <span className="score">{remoteScore}</span>
+                  <div className="rule"><span style={{ width: `${remoteScore / target * 100}%` }} /></div>
+                  <span className="micro">Reps</span>
+                </div>
+              </div>
+              <p>Can you beat this score?</p>
+              <div className="form">
+                <div className="actions">
+                  <button className="btnx" onClick={() => void shareResultCard()} disabled={resultActionBusy}>
+                    {resultActionBusy ? <LoaderCircle className="spin" size={17}/> : <Share2 size={17}/>}
+                    {resultActionBusy ? 'Preparing…' : 'Share result'}
+                  </button>
+                  <button className="secondary" onClick={() => void downloadResultCard()} disabled={resultActionBusy}>
+                    <Download size={17}/> Download
+                  </button>
+                </div>
+                {isHost ? (
+                  <button className="secondary" onClick={onReset} disabled={!connected}>
+                    <RefreshCw size={16}/> New round
+                  </button>
+                ) : <p>Waiting for the host to start a new round.</p>}
+                <p>Active time · {formatDuration(activeDurationMs)}</p>
+                {resultActionMessage && <p className="result-action-message" role="status">{resultActionMessage}</p>}
+              </div>
+            </section>
+          ) : (
+            <>
+              <section className="roomline">
+                <div className="keyline"><span className="micro">Lobby</span><strong>{roomCode}</strong></div>
+                <div className="links">
+                  <button className={remote ? 'bare' : 'bare invite-focus'} onClick={onCopy} disabled={!connected}>
+                    {copied ? <Check size={16}/> : <Copy size={16}/>} {copied ? 'Copied' : 'Invite a friend'}
+                  </button>
+                  <button className="bare transfer" onClick={onCopyRecovery} disabled={!connected || !recoveryUrl}>
+                    {recoveryCopied ? <Check size={16}/> : <LockKeyhole size={16}/>}
+                    {recoveryCopied ? 'Link ready' : 'Move to another device'}
+                  </button>
+                </div>
+              </section>
+              <div className="duel">
+                <section className="panel">
+                  <div className="legend">First to {target}{isLive && ` · ${total} / ${target * 2} total`}</div>
+                  <h1 aria-live="polite">
+                    {!started ? lobbyStatus : localWon || remoteWon ? resultTitle : isLive ? 'Match live' : 'Match paused'}
+                  </h1>
+                  <div className={target > 99 ? 'players large' : 'players'}>
+                    <div className="side">
+                      <span className="who">{name} <small>YOU</small></span>
+                      <span className="score">{localScore}<i> / {target}</i></span>
+                      <div className="rule"><span style={{ width: `${Math.min(100, localScore / target * 100)}%` }}/></div>
+                      <span className="micro">{localWon ? 'Target reached' : started ? 'Your score' : localReady ? 'Ready' : 'Not ready'}</span>
+                    </div>
+                    <span className="versus">VS</span>
+                    <div className="side">
+                      <span className="who">{opponentName}</span>
+                      <span className="score">{remote || started ? <>{remoteScore}<i> / {target}</i></> : '–'}</span>
+                      <div className="rule"><span style={{ width: `${Math.min(100, remoteScore / target * 100)}%` }}/></div>
+                      <span className="micro">{remoteWon ? 'Target reached' : !remote ? 'Waiting' : started ? 'Their score' : remoteReady ? 'Ready' : 'Connected'}</span>
+                    </div>
+                  </div>
+                  {!started ? (
+                    <>
+                      <div className="actions">
+                        <button className={localReady || !cameraActive ? 'secondary' : 'btnx'} onClick={onReady} disabled={!cameraActive}>
+                          {localReady ? 'Undo ready' : "I’m ready"} <Check size={16}/>
+                        </button>
+                        {isHost && (
+                          <button className={bothReady ? 'btnx' : 'secondary'} onClick={onStart} disabled={!bothReady}>
+                            Start match <ArrowRight size={16}/>
+                          </button>
+                        )}
+                      </div>
+                      <p className="guidance">{guidance}</p>
+                    </>
+                  ) : (
+                    <section className="match-actions">
+                      <div className="timer">
+                        <span>Active time</span>
+                        <b>{formatDuration(activeDurationMs)}</b>
+                        <span>{timerActive ? 'Active' : activeDurationMs > 0 || !isLive ? 'Paused' : 'Waiting for motion'}</span>
+                      </div>
+                      <div className="actions">
+                        {isLive && <button className="btnx" onClick={onPause}><Pause size={16}/> Pause</button>}
+                        {matchStatus === 'paused' && isHost && <button className="btnx" onClick={onResume} disabled={!remote || connection !== 'connected'}><Play size={16} fill="currentColor"/> Resume</button>}
+                        {matchStatus === 'paused' && !isHost && <span className="guidance">The host can resume the match.</span>}
+                      </div>
+                      {matchStatus === 'paused' && isHost && <p className="guidance">Both players must be connected to resume.</p>}
+                    </section>
+                  )}
+                </section>
+                <section className="viewfinder" aria-label="Your camera">
+                  <div className="device">
+                    <button disabled={cameraBusy} aria-pressed={cameraFacing === 'environment'} onClick={() => { if (cameraFacing !== 'environment') { if (cameraActive) void switchCamera(); else setCameraFacing('environment') } }}>Rear</button>
+                    <button disabled={cameraBusy} aria-pressed={cameraFacing === 'user'} onClick={() => { if (cameraFacing !== 'user') { if (cameraActive) void switchCamera(); else setCameraFacing('user') } }}>Front</button>
+                    <button onClick={() => void switchCamera()} disabled={cameraBusy} aria-label="Switch camera"><SwitchCamera size={16}/></button>
+                    {cameraFacing === 'user' && (
+                      <button type="button" aria-pressed={mirrorFrontCamera} disabled={cameraBusy}
+                        onClick={() => setMirrorFrontCamera((value) => !value)}>
+                        {mirrorFrontCamera ? 'Mirror on' : 'Mirror off'}
+                      </button>
+                    )}
+                  </div>
+                  <div className="lens">
+                    <video ref={videoRef} className={`camera-video ${cameraActive ? 'active' : ''} ${cameraFacing === 'user' ? 'front-camera' : ''} ${cameraFacing === 'user' && mirrorFrontCamera ? 'mirrored' : ''}`} playsInline muted />
+                    {!cameraActive && <div className="video-placeholder"><Camera size={35} aria-label="Camera off"/></div>}
+                    {cameraActive && <div className="camera-overlay"><span>{counterPhase === 'down' ? 'DOWN' : counterPhase === 'up' ? 'UP' : 'FINDING POSE'}</span>{angle !== null && <span>{Math.round(angle)}°</span>}</div>}
+                  </div>
+                  <p className="pose-status" role="status">
+                    {cameraActive || cameraBusy ? poseStatus : 'Place your phone to the side. Keep your shoulder, elbow and wrist in view.'}
+                  </p>
+                  {cameraError && <div className="problem" role="alert">{cameraError}</div>}
+                  {!cameraActive ? (
+                    <button className="btnx enable-camera" onClick={() => void startCamera()} disabled={cameraBusy}>
+                      {cameraBusy ? <><LoaderCircle className="spin" size={18}/> Starting…</> : <><Camera size={18}/> Turn on camera <ArrowRight className="glyph" /></>}
+                    </button>
+                  ) : (
+                    <button className="secondary camera-toggle" onClick={stopCamera}><VideoOff size={17}/> Turn off camera</button>
+                  )}
+                </section>
+              </div>
+              <div className="tips">
+                <span><LockKeyhole size={13}/> Keep your device transfer link private. Share only the invite.</span>
+                <button className="bare" aria-expanded={showSkeletonInfo} onClick={() => setShowSkeletonInfo(!showSkeletonInfo)}>
+                  {showSkeletonInfo ? '▾ Hide setup tips' : '▸ How should I position my phone?'}
+                </button>
+                {showSkeletonInfo && (
+                  <p>Set your phone on a stable surface beside you. Angle it toward your body. Keep your shoulder, elbow and wrist in frame. Lower fully and return steadily to the top. If your phone lies flat, use the rear camera or tilt it toward you.</p>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+        <footer className="tail">
+          <span className="note"><LockKeyhole className="glyph"/> Video stays on this device</span>
+          <span>Experimental counter · Stop if you feel pain or dizziness.</span>
+        </footer>
+      </div>
     </main>
   )
 }

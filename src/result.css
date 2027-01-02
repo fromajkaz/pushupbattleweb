@@ -1,0 +1,44 @@
+.lobby .finish {
+  margin-block: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: clamp(8px, 2.2dvh, 21px);
+  padding-block: 12px;
+}
+.lobby .finish h1 {
+  font-size: min(8cqw, 11dvh, 86px);
+  line-height: 1;
+  text-transform: uppercase;
+  letter-spacing: .003em;
+  overflow-wrap: anywhere;
+}
+.lobby .finish .long-result { font-size: min(5.5cqw, 7dvh, 54px); }
+.lobby .finish .players {
+  width: min(100%, 520px);
+  text-align: left;
+  padding-block: 4px;
+}
+.lobby .finish .score { font-size: min(12cqw, 16dvh, 134px); }
+.lobby .finish .large .score { font-size: min(8cqw, 11dvh, 78px); }
+.lobby .finish .form { width: min(100%, 460px); }
+.lobby .finish .actions .btnx { flex: 3; }
+.lobby .finish p {
+  font-size: clamp(12px, 1.36cqw, 14px);
+  color: var(--dim);
+}
+.lobby .finish .result-action-message { color: var(--accent); margin: 0; }
+.lobby .finish .actions button { padding-inline: 8px; }
+.lobby .finish .actions .secondary { flex: 1 0 auto; }
+@container (max-width: 630px) {
+  .lobby .finish h1 { font-size: min(14cqw, 68px); }
+  .lobby .finish .long-result { font-size: min(9cqw, 44px); }
+  .lobby .finish .score { font-size: min(17cqw, 76px); }
+  .lobby .finish .large .score { font-size: min(12cqw, 58px); }
+  .lobby .finish .actions button { font-size: 13px; gap: 5px; }
+}
+@media (max-height: 700px) {
+  .lobby .finish { gap: 8px; padding-block: 0; }
+  .lobby .finish .form { gap: 8px; }
+}

@@ -1,0 +1,83 @@
+.status-stage {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: clamp(12px, 2.8dvh, 21px);
+  padding-block: clamp(12px, 4dvh, 38px);
+}
+
+.status-stage h1 {
+  font-size: min(10.8cqw, 15dvh, 114px);
+  text-transform: uppercase;
+  letter-spacing: .003em;
+  transform: skewX(-6deg);
+}
+
+.status-stage .read { max-width: 40ch; }
+.status-stage .problem { max-width: 48ch; }
+.status-stage .form { width: min(100%, 360px); }
+.status-stage .strip {
+  border-block: 1px solid var(--edge);
+  min-height: 54px;
+}
+.status-stage .cancel-search {
+  min-height: 48px;
+  background: var(--field);
+  border: 1px solid var(--edge);
+}
+.status-stage .cancel-search:hover:enabled { border-color: var(--accent); }
+
+.status-icon {
+  display: grid;
+  place-items: center;
+  width: 55px;
+  height: 55px;
+  color: var(--accent);
+  border: 1px solid;
+  border-radius: var(--corners);
+}
+
+.search-pulse {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  height: 60px;
+  color: var(--accent);
+}
+
+.search-pulse::before, .search-pulse::after {
+  content: '';
+  width: 65px;
+  height: 53px;
+  transform: skewX(-22deg);
+  background: repeating-linear-gradient(90deg, currentColor 0 16px, transparent 16px 22px);
+  --direction: -1;
+  animation: search-impact 1.45s cubic-bezier(.36,.03,.19,1) infinite;
+}
+
+.search-pulse::after {
+  --direction: 1;
+  color: var(--ink);
+}
+
+@keyframes search-impact {
+  0%, 100% { translate: calc(var(--direction) * 22px) 0; }
+  42%, 56% { translate: calc(var(--direction) * -9px) 0; }
+}
+
+@container (max-width: 630px) {
+  .status-stage { padding-block: 25px; }
+  .status-stage h1 { font-size: clamp(48px, 14.3cqw, 74px); }
+}
+
+@media (min-width: 631px) and (max-height: 700px) {
+  .status-stage { gap: 12px; padding-block: 12px; }
+  .status-stage h1 { font-size: min(10.8cqw, 12dvh); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-pulse::before, .search-pulse::after { animation: none; }
+}
