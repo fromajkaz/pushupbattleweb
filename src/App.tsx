@@ -15,7 +15,7 @@ import { isSupabaseConfigured, supabase, type BattleChannel, type PlayerState } 
 import { clearRepEventsForRoom, enqueueRepEvent, getRepEventsForRoom, removeRepEvent } from './lib/repOutbox'
 
 type View = 'home' | 'join' | 'room' | 'denied' | 'matchmaking'
-type LobbyDenial = 'full' | 'offline' | 'invalid' | 'moved'
+type LobbyDenial = 'full' | 'offline' | 'invalid' | 'moved' | 'disconnected'
 const lobbyDenials = {
   full: {
     icon: LockKeyhole, title: 'Lobby is', accent: 'full.',
@@ -32,6 +32,10 @@ const lobbyDenials = {
   moved: {
     icon: Smartphone, title: 'Device', accent: 'changed.',
     detail: 'Your place is active on another device. This device no longer controls the match.',
+  },
+  disconnected: {
+    icon: TriangleAlert, title: 'Connection', accent: 'lost.',
+    detail: 'Your place in this lobby is no longer active. Reconnect to load the saved match on this device.',
   },
 }
 type RemotePlayer = PlayerState | null
@@ -190,6 +194,8 @@ export default function App() {
   const repAppendRef = useRef<Promise<void>>(Promise.resolve())
   const flushInFlightRef = useRef<Promise<void> | null>(null)
   const syncMatchRef = useRef<() => Promise<MatchSnapshot | null>>(async () => null)
+  const roomSession = useRef(0)
+  const roomTransition = useRef<Promise<void>>(Promise.resolve())
   const flushOutboxRef = useRef<() => Promise<void>>(async () => undefined)
 
   const started = matchStatus === 'in_progress' || matchStatus === 'paused' || matchStatus === 'completed'
@@ -269,14 +275,30 @@ export default function App() {
     if (opponentName) setRemoteName(opponentName)
   }, [])
 
+  const handleRoomError = useCallback((error: { message: string } | null, session: number) => {
+    if (session !== roomSession.current) return true
+    const lostSeat = error?.message === 'participant_not_admitted'
+    const invalidKey = error && ['invalid_host_recovery_token', 'invalid_guest_recovery_token', 'invalid_recovery_token'].includes(error.message)
+    if (!lostSeat && !invalidKey) return false
+    roomSession.current++
+    setRoomAdmitted(false)
+    setConnection('error')
+    setDenial(lostSeat ? 'disconnected' : 'invalid')
+    setMessage('')
+    setView('denied')
+    return true
+  }, [])
+
   const syncMatch = useCallback(async (): Promise<MatchSnapshot | null> => {
     if (!supabase || !roomCode) return null
+    const session = roomSession.current
     const token = isHost ? hostToken : guestToken
     const { data, error } = await supabase.rpc('get_or_create_push_battle_match_v1', {
       p_room_code: roomCode,
       p_player_id: playerId,
       p_recovery_token: token,
     })
+    if (handleRoomError(error, session)) return null
     const snapshot = !error ? asSnapshot(data) : null
     if (!snapshot) {
       if (error) setMessage(`Couldn't load the saved match: ${error.message}`)
@@ -285,17 +307,20 @@ export default function App() {
 
     try {
       const events = await getRepEventsForRoom(roomCode)
+      if (session !== roomSession.current) return null
+      setMessage(current => current.startsWith("Couldn't load the saved match:") ? '' : current)
       const stale = events.filter((event) => event.playerId === playerId && event.matchId !== snapshot.match_id)
       const pending = events.filter((event) => event.playerId === playerId && event.matchId === snapshot.match_id)
       setStaleOutboxCount(stale.length)
       applySnapshot(snapshot, pending.length)
       if (stale.length) setMessage(`${stale.length} reps from the previous round are still in the local queue. They can't be moved automatically.`)
     } catch (error) {
+      if (session !== roomSession.current) return null
       applySnapshot(snapshot)
       setMessage(error instanceof Error ? error.message : 'Could not read the local rep queue.')
     }
     return snapshot
-  }, [applySnapshot, guestToken, hostToken, isHost, playerId, roomCode])
+  }, [applySnapshot, guestToken, handleRoomError, hostToken, isHost, playerId, roomCode])
 
   useEffect(() => { syncMatchRef.current = syncMatch }, [syncMatch])
 
@@ -303,6 +328,7 @@ export default function App() {
     if (flushInFlightRef.current) return flushInFlightRef.current
     const run = async () => {
       if (!supabase || !roomCode || !matchId || !roomAdmitted || connection !== 'connected') return
+      const session = roomSession.current
       let acceptedAny = false
       try {
         const events = await getRepEventsForRoom(roomCode)
@@ -318,6 +344,7 @@ export default function App() {
             p_event_id: event.eventId,
             p_client_occurred_at: event.clientOccurredAt,
           })
+          if (handleRoomError(error, session)) return
           if (error) {
             setMessage('Some reps could not sync. Your queue is saved on this device and will sync when you reconnect.')
             return
@@ -338,7 +365,7 @@ export default function App() {
     })
     flushInFlightRef.current = running
     return running
-  }, [broadcast, connection, guestToken, hostToken, isHost, matchId, playerId, roomAdmitted, roomCode])
+  }, [broadcast, connection, guestToken, handleRoomError, hostToken, isHost, matchId, playerId, roomAdmitted, roomCode])
 
   useEffect(() => { flushOutboxRef.current = flushOutbox }, [flushOutbox])
 
@@ -591,7 +618,7 @@ export default function App() {
   }, [view, matchmakingToken, playerId, playerName, matchmakingRetry])
 
   useEffect(() => {
-    if (!roomCode || (!isHost && !guestToken)) return
+    if (view !== 'room' || !roomCode || (!isHost && !guestToken)) return
     if (!supabase) {
       setConnection('error')
       setMessage('Supabase is not configured. Add the project URL and publishable key to your environment variables.')
@@ -602,13 +629,16 @@ export default function App() {
     let channel: BattleChannel | null = null
     let cancelled = false
     let reserved = false
+    const session = ++roomSession.current
     const token = isHost ? hostToken : guestToken
+    const leave = () => client.rpc('leave_push_battle_room_v2', { p_room_code: roomCode, p_player_id: playerId, p_recovery_token: token })
 
     setConnection('connecting')
     setRoomAdmitted(false)
     setMessage('')
 
     const setupRoom = async () => {
+      if (cancelled) return
       const { data, error } = isHost && hostToken
         ? await client.rpc('claim_push_battle_host_v4', {
             p_room_code: roomCode,
@@ -626,7 +656,7 @@ export default function App() {
 
       if (cancelled) {
         const lateAdmission = (Array.isArray(data) ? data[0] : data) as { allowed?: boolean } | null
-        if (!error && lateAdmission?.allowed) await client.rpc('leave_push_battle_room_v2', { p_room_code: roomCode, p_player_id: playerId, p_recovery_token: token })
+        if (!error && lateAdmission?.allowed) await leave()
         return
       }
       if (error) {
@@ -668,6 +698,7 @@ export default function App() {
         p_player_id: playerId,
         p_recovery_token: token,
       })
+      if (handleRoomError(initialSnapshotResult.error, session)) return
       const initialSnapshot = !initialSnapshotResult.error ? asSnapshot(initialSnapshotResult.data) : null
       if (!initialSnapshot) {
         setConnection('error')
@@ -677,12 +708,14 @@ export default function App() {
 
       try {
         const events = await getRepEventsForRoom(roomCode)
+        if (cancelled) return
         const stale = events.filter((event) => event.playerId === playerId && event.matchId !== initialSnapshot.match_id)
         const pending = events.filter((event) => event.playerId === playerId && event.matchId === initialSnapshot.match_id)
         setStaleOutboxCount(stale.length)
         applySnapshot(initialSnapshot, pending.length)
         if (stale.length) setMessage(`${stale.length} reps from a previous round are available to review and remove.`)
       } catch (error) {
+        if (cancelled) return
         applySnapshot(initialSnapshot)
         setMessage(error instanceof Error ? error.message : 'Could not open the local rep queue.')
       }
@@ -694,9 +727,10 @@ export default function App() {
       channel = client.channel(`push-battle:${roomCode}`, { config: { broadcast: { self: false }, private: false } })
       channelRef.current = channel
       channel
-        .on('broadcast', { event: 'match_updated' }, () => { void syncMatchRef.current() })
+        .on('broadcast', { event: 'match_updated' }, () => { if (!cancelled) void syncMatchRef.current() })
         .on('broadcast', { event: 'hello' }, () => { void channel?.send({ type: 'broadcast', event: 'match_updated', payload: {} }) })
         .subscribe((status) => {
+          if (cancelled) return
           if (status === 'SUBSCRIBED') {
             setConnection('connected')
             void channel?.send({ type: 'broadcast', event: 'hello', payload: {} })
@@ -707,21 +741,30 @@ export default function App() {
         })
     }
 
-    void setupRoom()
+    // Finish a previous claim or leave before reclaiming the same seat.
+    roomTransition.current = roomTransition.current.then(setupRoom).catch(() => {
+      if (!cancelled) {
+        setConnection('error')
+        setMessage("Couldn't connect to the lobby. Check your connection and try again.")
+      }
+    })
     return () => {
       cancelled = true
+      const shouldLeave = reserved && session === roomSession.current
+      roomSession.current++
       if (channel) {
         if (channelRef.current === channel) channelRef.current = null
         void client.removeChannel(channel)
       }
-      if (reserved) void client.rpc('leave_push_battle_room_v2', { p_room_code: roomCode, p_player_id: playerId, p_recovery_token: token })
+      if (shouldLeave) roomTransition.current = roomTransition.current.then(async () => { await leave() })
     }
-  }, [applySnapshot, roomCode, playerId, playerName, isHost, hostToken, guestToken])
+  }, [applySnapshot, handleRoomError, roomCode, playerId, playerName, isHost, hostToken, guestToken, view])
 
   useEffect(() => {
     if (!roomCode || !roomAdmitted || !supabase) return
     const client = supabase
     const token = isHost ? hostToken : guestToken
+    const session = roomSession.current
     let heartbeatInFlight = false
     const heartbeat = window.setInterval(async () => {
       if (heartbeatInFlight) return
@@ -732,13 +775,12 @@ export default function App() {
           p_player_id: playerId,
           p_recovery_token: token,
         })
+        if (handleRoomError(error, session)) return
         if (!error && data === false) {
+          roomSession.current++
           setRoomAdmitted(false)
           setConnection('error')
           setDenial('moved')
-          const activeChannel = channelRef.current
-          channelRef.current = null
-          if (activeChannel) void client.removeChannel(activeChannel)
           setView('denied')
         } else if (!error) {
           await syncMatchRef.current()
@@ -749,7 +791,7 @@ export default function App() {
       }
     }, 8000)
     return () => window.clearInterval(heartbeat)
-  }, [roomCode, roomAdmitted, playerId, isHost, hostToken, guestToken])
+  }, [roomCode, roomAdmitted, playerId, isHost, hostToken, guestToken, handleRoomError])
 
   useEffect(() => {
     if (roomAdmitted && connection === 'connected' && matchId) void flushOutbox()
@@ -757,6 +799,7 @@ export default function App() {
 
   const toggleReady = async () => {
     if (!supabase || !roomAdmitted || !matchId) return
+    const session = roomSession.current
     const { error } = await supabase.rpc('set_push_battle_ready_v1', {
       p_room_code: roomCode,
       p_player_id: playerId,
@@ -764,6 +807,7 @@ export default function App() {
       p_match_id: matchId,
       p_ready: !localReady,
     })
+    if (handleRoomError(error, session)) return
     if (error) { setMessage(`Couldn't save your ready status: ${error.message}`); return }
     await syncMatchRef.current()
     await broadcast('match_updated', { matchId })
@@ -771,6 +815,7 @@ export default function App() {
 
   const runMatchAction = async (action: 'start' | 'pause' | 'resume') => {
     if (!supabase || !roomAdmitted || !matchId) return
+    const session = roomSession.current
     const { error } = await supabase.rpc('set_push_battle_match_action_v1', {
       p_room_code: roomCode,
       p_player_id: playerId,
@@ -778,6 +823,7 @@ export default function App() {
       p_match_id: matchId,
       p_action: action,
     })
+    if (handleRoomError(error, session)) return
     if (error) { setMessage(`Couldn't update the match: ${error.message}`); return }
     await syncMatchRef.current()
     await broadcast('match_updated', { matchId, action })
@@ -785,12 +831,14 @@ export default function App() {
 
   const createNewMatch = async () => {
     if (!supabase || !isHost || !roomAdmitted || !matchId) return
+    const session = roomSession.current
     const { error } = await supabase.rpc('create_new_push_battle_match_v1', {
       p_room_code: roomCode,
       p_player_id: playerId,
       p_recovery_token: hostToken,
       p_match_id: matchId,
     })
+    if (handleRoomError(error, session)) return
     if (error) { setMessage(`Couldn't start a new round: ${error.message}`); return }
     await syncMatchRef.current()
     await broadcast('match_updated', { action: 'new_match' })
@@ -807,6 +855,7 @@ export default function App() {
   }
 
   const leaveRoom = () => {
+    setMessage('')
     setView('home')
     setRoomCode('')
     setRoomAdmitted(false)
@@ -903,7 +952,12 @@ export default function App() {
             <p className="read">{detail}</p>
             <div className="form">
               <div className="strip"><span>Lobby code</span><b>{roomCode}</b></div>
-              <button className="btnx" onClick={leaveRoom}>
+              {denial === 'disconnected' && (
+                <button className="btnx" onClick={() => { setConnection('connecting'); setView('room') }}>
+                  Reconnect <ArrowRight className="glyph" />
+                </button>
+              )}
+              <button className={denial === 'disconnected' ? 'bare' : 'btnx'} onClick={leaveRoom}>
                 Back to home <ArrowRight className="glyph" />
               </button>
             </div>

@@ -212,7 +212,10 @@
   .lobby .score { font-size: clamp(46px, 13cqw, 72px); }
   .lobby .large .score { font-size: clamp(23px, 8cqw, 40px); }
   .lobby .device button { min-height: 44px; padding-inline: 2px; }
-  .lobby .lens { aspect-ratio: 2.7; max-height: none; }
+  .lobby .lens {
+    aspect-ratio: 3 / 4;
+    max-height: max(260px, 56dvh);
+  }
   .lobby .viewfinder > button { order: -3; min-height: 48px; }
   .lobby .device { order: -2; }
   .lobby .viewfinder .problem { order: -4; }
